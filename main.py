@@ -57,20 +57,18 @@ WEEKDAYS = ["周一","周二","周三","周四","周五","周六","周日"]
 
 # ---------- 统一主题 ----------
 COLORS = {
-    "primary": (0.12, 0.38, 0.72, 1),
-    "primary_dark": (0.08, 0.25, 0.50, 1),
-    "primary_light": (0.90, 0.95, 1.00, 1),
-
-    "background": (0.95, 0.97, 0.99, 1),
+    # 主色：清爽蓝；强调色只用于状态和关键操作。
+    "primary": (0.16, 0.43, 0.82, 1),
+    "primary_dark": (0.10, 0.29, 0.58, 1),
+    "primary_light": (0.91, 0.95, 1.00, 1),
+    "background": (0.955, 0.968, 0.985, 1),
     "surface": (1, 1, 1, 1),
-
     "text": (0.12, 0.17, 0.25, 1),
-    "text_secondary": (0.40, 0.46, 0.55, 1),
-    "border": (0.86, 0.89, 0.94, 1),
-
-    "success": (0.10, 0.55, 0.40, 1),
-    "danger": (0.78, 0.25, 0.28, 1),
-    "warning": (0.90, 0.60, 0.10, 1),
+    "text_secondary": (0.43, 0.49, 0.58, 1),
+    "border": (0.88, 0.91, 0.95, 1),
+    "success": (0.10, 0.58, 0.43, 1),
+    "danger": (0.80, 0.27, 0.30, 1),
+    "warning": (0.90, 0.61, 0.16, 1),
 }
 
 
@@ -129,7 +127,7 @@ class Field(BoxLayout):
             padding=(dp(12), dp(9)),
             background_normal="",
             background_active="",
-            background_color=(0.97, 0.98, 1, 1),
+            background_color=(0.965, 0.975, 0.99, 1),
             foreground_color=COLORS["text"],
             cursor_color=COLORS["primary"],
         )
@@ -770,54 +768,42 @@ class CourseApp(App):
 
         return root
 
-    def bottom_nav(self):
-        # 底部导航增加整体边框与每个按钮的细边框，保持五等分对齐。
+    def bottom_nav(self, current_name=None):
+        """统一的五项底部导航；当前页面使用浅蓝高亮。"""
         nav = BoxLayout(
-            size_hint_y=None,
-            height=dp(62),
-            spacing=dp(6),
-            padding=[dp(6), dp(5), dp(6), dp(5)]
+            size_hint_y=None, height=dp(66), spacing=dp(5),
+            padding=[dp(7), dp(7), dp(7), dp(7)]
         )
         with nav.canvas.before:
-            Color(.84, .88, .94, 1)
-            nav_bg = RoundedRectangle(pos=nav.pos, size=nav.size, radius=[dp(12)])
-        with nav.canvas.after:
-            Color(.70, .77, .87, 1)
-            nav_border = Line(rounded_rectangle=(nav.x, nav.y, nav.width, nav.height, dp(12)), width=1.1)
-        def sync_nav(*_):
-            nav_bg.pos = nav.pos
-            nav_bg.size = nav.size
-            nav_border.rounded_rectangle = (nav.x, nav.y, nav.width, nav.height, dp(12))
-        nav.bind(pos=sync_nav, size=sync_nav)
+            Color(1, 1, 1, 1)
+            bg = RoundedRectangle(pos=nav.pos, size=nav.size, radius=[dp(18)])
+            Color(*COLORS["border"])
+            border = Line(rounded_rectangle=(nav.x, nav.y, nav.width, nav.height, dp(18)), width=0.8)
+        def sync(*_):
+            bg.pos, bg.size = nav.pos, nav.size
+            border.rounded_rectangle = (nav.x, nav.y, nav.width, nav.height, dp(18))
+        nav.bind(pos=sync, size=sync)
 
-        # 底部常驻入口与高频操作保持一致；模板、导出与备份从首页常用功能进入。
         items = [
-            ("首页", "home"),
-            ("录入", "add"),
-            ("记录", "records"),
-            ("日历", "calendar"),
-            ("工资", "salary"),
+            ("⌂", "首页", "home"),
+            ("＋", "录入", "add"),
+            ("▤", "记录", "records"),
+            ("▦", "日历", "calendar"),
+            ("￥", "工资", "salary"),
         ]
-
-        for title, target in items:
+        for symbol, title, target in items:
+            active = target == current_name
             btn = Button(
-                text=title,
-                font_name="ChineseFont",
-                font_size="12sp",
-                background_normal="",
-                background_down="",
-                background_color=(.96, .975, .995, 1),
-                color=COLORS["primary_dark"]
+                text=f"{symbol}\n{title}", font_name="ChineseFont", font_size="12sp",
+                bold=active, halign="center", valign="middle",
+                background_normal="", background_down="",
+                background_color=COLORS["primary_light"] if active else (1, 1, 1, 1),
+                color=COLORS["primary"] if active else COLORS["text_secondary"],
+                padding=(dp(2), dp(2))
             )
-            with btn.canvas.after:
-                Color(.82, .87, .93, 1)
-                outline = Line(rectangle=(btn.x, btn.y, btn.width, btn.height), width=0.8)
-            def sync_outline(widget, *_args, line=outline):
-                line.rectangle = (widget.x, widget.y, widget.width, widget.height)
-            btn.bind(pos=sync_outline, size=sync_outline)
+            btn.bind(size=lambda w, *_: setattr(w, "text_size", w.size))
             btn.bind(on_release=lambda *_ , target=target: self.go(target))
             nav.add_widget(btn)
-
         return nav
 
     def open_date_picker(self, field):
@@ -989,26 +975,25 @@ class CourseApp(App):
         popup.open()
 
     def page_shell(self, title, name):
+        """统一页面骨架：浅灰底色、白色标题栏、内容滚动区和固定底栏。"""
         root = BoxLayout(
             orientation="vertical",
             padding=[dp(12), dp(8), dp(12), dp(8)],
-            spacing=dp(8)
+            spacing=dp(9)
         )
 
-        header = BoxLayout(
-            size_hint_y=None,
-            height=dp(52),
-            spacing=dp(8)
+        header = Surface(
+            orientation="horizontal", size_hint_y=None, height=dp(54),
+            padding=[dp(10), dp(5), dp(10), dp(5)], spacing=dp(6),
+            bg=COLORS["surface"], radius=16
         )
-
-        # 左右使用等宽区域，保证“返回首页”按钮不会把标题挤偏。
-        side_width = dp(104)
+        side_width = dp(92)
         if name != "home":
             back = Button(
-                text="‹ 返回首页", font_name="ChineseFont", font_size="14sp",
+                text="‹  首页", font_name="ChineseFont", font_size="13sp",
                 size_hint=(None, 1), width=side_width,
-                background_normal="", background_color=COLORS["primary_light"],
-                color=COLORS["primary_dark"]
+                background_normal="", background_down="",
+                background_color=COLORS["primary_light"], color=COLORS["primary_dark"]
             )
             back.bind(on_release=lambda *_: self.go("home"))
             header.add_widget(back)
@@ -1016,57 +1001,40 @@ class CourseApp(App):
             header.add_widget(Widget(size_hint_x=None, width=side_width))
 
         title_label = Label(
-            text=title,
-            font_name="TitleFont" if TITLE_FONT_PATH else "ChineseFont",
-            font_size="21sp", bold=True, color=COLORS["text"],
+            text=title, font_name="TitleFont" if TITLE_FONT_PATH else "ChineseFont",
+            font_size="19sp", bold=True, color=COLORS["text"],
             halign="center", valign="middle", size_hint_x=1
         )
-        title_label.bind(size=lambda widget, size: setattr(widget, "text_size", (size[0], None)))
+        title_label.bind(size=lambda widget, size: setattr(widget, "text_size", size))
         header.add_widget(title_label)
         header.add_widget(Widget(size_hint_x=None, width=side_width))
         root.add_widget(header)
 
-        if name == "home":
-            content = self.home_content()
-        elif name == "add":
-            content = self.add_content()
-        elif name == "records":
-            content = self.records_content()
-        elif name == "calendar":
-            content = self.calendar_content()
-        elif name == "templates":
-            content = self.templates_content()
-        elif name == "salary":
-            content = self.salary_content()
-        else:
-            content = self.export_content()
-
+        builders = {
+            "home": self.home_content,
+            "add": self.add_content,
+            "records": self.records_content,
+            "calendar": self.calendar_content,
+            "templates": self.templates_content,
+            "salary": self.salary_content,
+            "export": self.export_content,
+        }
+        content = builders.get(name, self.export_content)()
         sv = ScrollView(
-            do_scroll_x=False,
-            bar_width=dp(3),
+            do_scroll_x=False, bar_width=dp(3),
             scroll_type=["content", "bars"],
-            bar_color=(0.35, 0.65, 0.85, 0.65),
-            bar_inactive_color=(0.65, 0.78, 0.88, 0.25)
+            bar_color=(0.30, 0.53, 0.82, 0.55),
+            bar_inactive_color=(0.65, 0.75, 0.88, 0.18)
         )
-
-        # 滚动区域使用浅蓝白色背景
         with sv.canvas.before:
-            Color(0.94, 0.97, 1.00, 1)
-            sv_bg = RoundedRectangle(
-                pos=sv.pos,
-                size=sv.size,
-                radius=[dp(12)]
-            )
-
+            Color(*COLORS["background"])
+            bg_rect = RoundedRectangle(pos=sv.pos, size=sv.size, radius=[dp(16)])
         def sync_scroll_bg(*_):
-            sv_bg.pos = sv.pos
-            sv_bg.size = sv.size
-
+            bg_rect.pos, bg_rect.size = sv.pos, sv.size
         sv.bind(pos=sync_scroll_bg, size=sync_scroll_bg)
-
         sv.add_widget(content)
         root.add_widget(sv)
-        root.add_widget(self.bottom_nav())
+        root.add_widget(self.bottom_nav(name))
         return root
 
     def column(self, spacing=dp(8)):
@@ -1076,45 +1044,28 @@ class CourseApp(App):
         return box
 
     def button(self, text, callback, height=48, tone="blue"):
+        """统一圆角按钮，按主操作/辅助/成功/危险状态区分颜色。"""
         palette = {
-            "blue": (
-                COLORS["primary"],
-                (1, 1, 1, 1)
-            ),
-            "soft": (
-                COLORS["primary_light"],
-                COLORS["primary_dark"]
-            ),
-            "green": (
-                COLORS["success"],
-                (1, 1, 1, 1)
-            ),
-            "red": (
-                COLORS["danger"],
-                (1, 1, 1, 1)
-            ),
-            "gray": (
-                (0.93, 0.95, 0.97, 1),
-                COLORS["text_secondary"]
-            )
+            "blue": (COLORS["primary"], (1, 1, 1, 1)),
+            "soft": (COLORS["primary_light"], COLORS["primary_dark"]),
+            "green": (COLORS["success"], (1, 1, 1, 1)),
+            "red": (COLORS["danger"], (1, 1, 1, 1)),
+            "gray": ((0.93, 0.95, 0.98, 1), COLORS["text_secondary"]),
         }
-
         bg, fg = palette.get(tone, palette["blue"])
-
         btn = Button(
-            text=text,
-            font_name="ChineseFont",
-            font_size="14sp",
-            bold=True,
-            size_hint_y=None,
-            height=dp(height),
-            background_normal="",
-            background_down="",
-            background_color=bg,
-            color=fg,
-            padding=(dp(10), dp(5))
+            text=text, font_name="ChineseFont", font_size="14sp", bold=True,
+            size_hint_y=None, height=dp(height),
+            background_normal="", background_down="",
+            background_color=(0, 0, 0, 0), color=fg,
+            padding=(dp(12), dp(5))
         )
-
+        with btn.canvas.before:
+            color = Color(*bg)
+            rect = RoundedRectangle(pos=btn.pos, size=btn.size, radius=[dp(12)])
+        def sync(*_):
+            rect.pos, rect.size = btn.pos, btn.size
+        btn.bind(pos=sync, size=sync)
         btn.bind(on_release=lambda *_: callback())
         return btn
 
@@ -1146,9 +1097,29 @@ class CourseApp(App):
 
     def go(self, name):
         self.sm.current = name
-        if name == "records": self.refresh_records()
-        elif name == "calendar": self.refresh_calendar()
-        elif name == "templates": self.refresh_templates()
+        if name == "home":
+            self.refresh_home_stats()
+        elif name == "records":
+            self.refresh_records()
+        elif name == "calendar":
+            self.refresh_calendar()
+        elif name == "templates":
+            self.refresh_templates()
+
+    def refresh_home_stats(self):
+        """重新读取数据库并更新首页课程统计数字。"""
+        try:
+            total = len(self.db.get_records())
+            today = date.today()
+            month_count = len(self.db.get_month_records(today.year, today.month))
+        except Exception as exc:
+            print(f"首页课程统计刷新失败：{exc}")
+            return
+
+        if hasattr(self, "home_total_label"):
+            self.home_total_label.text = str(total)
+        if hasattr(self, "home_month_label"):
+            self.home_month_label.text = str(month_count)
 
 
     def notice(self, title, message):
@@ -1355,13 +1326,18 @@ class CourseApp(App):
             ))
             card.add_widget(icon_box)
             info = BoxLayout(orientation="vertical", spacing=dp(1))
-            info.add_widget(AutoLabel(
+            value_label = AutoLabel(
                 text=value,
                 font_name=title_font,
                 font_size="24sp",
                 bold=True,
                 color=accent
-            ))
+            )
+            if caption == "累计课程":
+                self.home_total_label = value_label
+            elif caption == "本月课程":
+                self.home_month_label = value_label
+            info.add_widget(value_label)
             info.add_widget(AutoLabel(
                 text=caption,
                 font_name="ChineseFont",
@@ -1497,19 +1473,25 @@ class CourseApp(App):
         return c
 
     def section_title(self, text):
-        title = Label(
-            text=text,
-            font_name="TitleFont" if TITLE_FONT_PATH else "ChineseFont",
-            font_size="16sp",
-            bold=True,
-            size_hint_y=None,
-            height=dp(36),
-            color=COLORS["primary_dark"],
-            halign="center",
-            valign="middle"
+        """左对齐分组标题，配蓝色标识条，替代大面积居中标题。"""
+        bar = Surface(
+            orientation="horizontal", size_hint_y=None, height=dp(38),
+            padding=[dp(10), dp(3), dp(8), dp(3)], spacing=dp(9),
+            bg=(0.93, 0.96, 1.0, 1), radius=10
         )
-        title.bind(size=lambda widget, size: setattr(widget, "text_size", size))
-        return title
+        accent = Widget(size_hint_x=None, width=dp(4))
+        with accent.canvas.before:
+            Color(*COLORS["primary"])
+            marker = RoundedRectangle(pos=accent.pos, size=accent.size, radius=[dp(2)])
+        accent.bind(pos=lambda w, *_: setattr(marker, "pos", w.pos),
+                    size=lambda w, *_: setattr(marker, "size", w.size))
+        bar.add_widget(accent)
+        bar.add_widget(Label(
+            text=text, font_name="TitleFont" if TITLE_FONT_PATH else "ChineseFont",
+            font_size="14sp", bold=True, color=COLORS["primary_dark"],
+            halign="left", valign="middle"
+        ))
+        return bar
 
     def add_content(self):
         c = self.column(dp(6))
@@ -1906,10 +1888,18 @@ class CourseApp(App):
             self.preview.text = "课时预览：填写日期和时间后保存时校验。"
 
     def records_content(self):
-        c=self.column(dp(8)); c.padding=dp(6)
-        self.search=Field("关键词（学生/学科/地点/年级）","","输入后点击查询")
-        c.add_widget(self.search); c.add_widget(self.button("查询 / 刷新",self.refresh_records))
-        self.records_box=self.column(dp(6)); c.add_widget(self.records_box)
+        c = self.column(dp(10))
+        c.padding = [dp(8), dp(10), dp(8), dp(14)]
+        search_card = Surface(
+            orientation="vertical", padding=dp(12), spacing=dp(8),
+            size_hint_y=None, height=dp(148), bg=COLORS["surface"], radius=16
+        )
+        self.search = Field("关键词搜索", "", "学生姓名、学科、地点或年级")
+        search_card.add_widget(self.search)
+        search_card.add_widget(self.button("查询 / 刷新课程", self.refresh_records, 42, "blue"))
+        c.add_widget(search_card)
+        self.records_box = self.column(dp(9))
+        c.add_widget(self.records_box)
         return c
 
     def refresh_records(self):
@@ -1934,16 +1924,16 @@ class CourseApp(App):
                 padding=dp(12),
                 spacing=dp(7),
                 size_hint_y=None,
-                height=dp(215),
-                bg=(1, 1, 1, 1),
-                radius=15
+                height=dp(218),
+                bg=COLORS["surface"],
+                radius=17
             )
 
             # 日期与时间
             card.add_widget(AutoLabel(
                 text=f"{r['日期']}   {r['开始时间']} - {r['结束时间']}",
                 font_name="ChineseFont",
-                font_size="16sp",
+                font_size="15sp",
                 bold=True,
                 size_hint_y=None,
                 height=dp(28),
@@ -2082,25 +2072,42 @@ class CourseApp(App):
         self.f_teacher.input.text=r.get("任课老师","")
 
     def calendar_content(self):
-        c=self.column(dp(8)); c.padding=dp(6)
-        self.cal_date = DateField(
-            "选择日期",
-            date.today().isoformat(),
-            self.open_date_picker
+        c = self.column(dp(10))
+        c.padding = [dp(8), dp(10), dp(8), dp(14)]
+
+        day_card = Surface(
+            orientation="vertical", padding=dp(12), spacing=dp(8),
+            size_hint_y=None, height=dp(270), bg=COLORS["surface"], radius=16
         )
-        self.cal_filter=Field("老师筛选（可空）","","按课程模板中匹配老师筛选")
-        c.add_widget(self.cal_date);c.add_widget(self.cal_filter)
-        c.add_widget(self.button("查看当天课程",self.refresh_calendar))
-        self.cal_results=self.column(dp(6));c.add_widget(self.cal_results)
+        day_card.add_widget(self.section_title("当天课程"))
+        self.cal_date = DateField("选择日期", date.today().isoformat(), self.open_date_picker)
+        self.cal_filter = Field("老师筛选（可选）", "", "输入老师姓名")
+        day_card.add_widget(self.cal_date)
+        day_card.add_widget(self.cal_filter)
+        day_card.add_widget(self.button("查看当天课程", self.refresh_calendar, 42, "blue"))
+        c.add_widget(day_card)
+
+        self.cal_results = self.column(dp(7))
+        c.add_widget(self.cal_results)
+
+        week_card = Surface(
+            orientation="vertical", padding=dp(12), spacing=dp(8),
+            size_hint_y=None, height=dp(198), bg=COLORS["surface"], radius=16
+        )
+        week_card.add_widget(self.section_title("周课表管理"))
         self.week_target = DateField(
-            "目标周周一",
+            "目标周日期（自动定位到周一）",
             (date.today() - timedelta(days=date.today().weekday())).isoformat(),
             self.open_date_picker
         )
-        c.add_widget(self.week_target);c.add_widget(self.button("复制上一周课表到目标周",self.copy_previous_week))
-        self.week_results=self.column(dp(4));c.add_widget(self.week_results)
-        c.add_widget(self.button("刷新周课表",self.refresh_calendar))
+        week_card.add_widget(self.week_target)
+        week_card.add_widget(self.button("复制上一周课表", self.copy_previous_week, 42, "soft"))
+        c.add_widget(week_card)
+        self.week_results = self.column(dp(5))
+        c.add_widget(self.week_results)
+        c.add_widget(self.button("刷新周课表", self.refresh_calendar, 42, "gray"))
         return c
+
     def refresh_calendar(self):
         if not hasattr(self,"cal_results"):return
         self.cal_results.clear_widgets()
@@ -2130,22 +2137,34 @@ class CourseApp(App):
         except Exception as e:self.notice("复制失败",str(e))
 
     def templates_content(self):
-        c=self.column(dp(6));c.padding=dp(6)
-        self.t_student=Field("学生姓名（多人用顿号分隔）")
-        self.t_count=Field("学生人数", "1")
-        self.t_grade=SelectField("年级",GRADES,"8年级")
-        self.t_location=SelectField("上课地点",LOCATIONS,LOCATIONS[0])
-        self.t_teachers=Field("任课老师（多个用顿号分隔）")
-        self.t_weekday=SelectField("每周星期",WEEKDAYS,"周一")
-        self.t_start=TimeField("开始时间","16:00",self.open_time_picker)
-        self.t_end=TimeField("结束时间","17:00",self.open_time_picker)
-        self.t_subject=SelectField("学科",SUBJECTS,"数学")
-        self.template_fields=[self.t_student,self.t_count,self.t_grade,self.t_location,self.t_teachers,self.t_weekday,self.t_start,self.t_end,self.t_subject]
-        for f in self.template_fields:c.add_widget(f)
-        c.add_widget(self.button("保存 / 更新模板",self.save_template))
-        c.add_widget(self.button("清空模板表单",self.clear_template_form))
-        self.template_box=self.column(dp(4));c.add_widget(self.template_box)
+        c = self.column(dp(10))
+        c.padding = [dp(8), dp(10), dp(8), dp(14)]
+        form = Surface(
+            orientation="vertical", padding=dp(12), spacing=dp(7),
+            size_hint_y=None, height=dp(840), bg=COLORS["surface"], radius=16
+        )
+        form.add_widget(self.section_title("模板信息"))
+        self.t_student = Field("学生姓名（多人用顿号分隔）")
+        self.t_count = Field("学生人数", "1")
+        self.t_grade = SelectField("年级", GRADES, "8年级")
+        self.t_location = SelectField("上课地点", LOCATIONS, LOCATIONS[0])
+        self.t_teachers = Field("任课老师（多个用顿号分隔）")
+        self.t_weekday = SelectField("每周星期", WEEKDAYS, "周一")
+        self.t_start = TimeField("开始时间", "16:00", self.open_time_picker)
+        self.t_end = TimeField("结束时间", "17:00", self.open_time_picker)
+        self.t_subject = SelectField("学科", SUBJECTS, "数学")
+        self.template_fields = [self.t_student, self.t_count, self.t_grade, self.t_location,
+                                self.t_teachers, self.t_weekday, self.t_start, self.t_end, self.t_subject]
+        for field in self.template_fields:
+            form.add_widget(field)
+        form.add_widget(self.button("保存 / 更新模板", self.save_template, 44, "blue"))
+        form.add_widget(self.button("清空表单", self.clear_template_form, 40, "gray"))
+        c.add_widget(form)
+        c.add_widget(self.section_title("已保存模板"))
+        self.template_box = self.column(dp(7))
+        c.add_widget(self.template_box)
         return c
+
     def load_templates(self):
         try:
             with open(self.templates_path,"r",encoding="utf-8") as f:data=json.load(f)
@@ -2235,13 +2254,43 @@ class CourseApp(App):
         self.t_subject.input.text="数学"
 
     def salary_content(self):
-        c=self.column(dp(8));c.padding=dp(6)
-        self.sal_year=Field("年份",str(date.today().year));self.sal_month=Field("月份",str(date.today().month))
-        for f in (self.sal_year,self.sal_month):c.add_widget(f)
-        c.add_widget(self.label("加班明细自动读取课程记录中的‘三倍课时’。三倍课时大于0即视为加班，无需单独录入。",76))
-        c.add_widget(self.button("计算工资并导出工资明细",self.calculate_salary,54))
-        self.salary_result=self.label("尚未计算工资",420);c.add_widget(self.salary_result)
-        c.add_widget(self.label("固定工资参数沿用原代码：基本工资2000、晚托1000、全勤100、教师资格证补贴400。",72))
+        c = self.column(dp(10))
+        c.padding = [dp(8), dp(10), dp(8), dp(14)]
+        query = Surface(
+            orientation="vertical", padding=dp(12), spacing=dp(8),
+            size_hint_y=None, height=dp(280), bg=COLORS["surface"], radius=16
+        )
+        query.add_widget(self.section_title("统计月份"))
+        self.sal_year = Field("年份", str(date.today().year))
+        self.sal_month = Field("月份", str(date.today().month))
+        query.add_widget(self.sal_year)
+        query.add_widget(self.sal_month)
+        query.add_widget(self.button("计算工资并导出明细", self.calculate_salary, 46, "blue"))
+        c.add_widget(query)
+
+        overtime_note = Surface(
+            orientation="vertical", padding=dp(12), spacing=dp(4),
+            size_hint_y=None, height=dp(94), bg=(0.91, 0.96, 1, 1), radius=14
+        )
+        overtime_note.add_widget(self.label("加班统计", 22, COLORS["primary_dark"], "13sp"))
+        overtime_note.add_widget(self.label(
+            "自动读取课程记录中的三倍课时；三倍课时大于 0 即视为加班，无需单独录入。",
+            40, COLORS["text_secondary"], "12sp"
+        ))
+        c.add_widget(overtime_note)
+
+        result_card = Surface(
+            orientation="vertical", padding=dp(12), spacing=dp(6),
+            size_hint_y=None, height=dp(500), bg=COLORS["surface"], radius=16
+        )
+        result_card.add_widget(self.section_title("工资统计结果"))
+        self.salary_result = self.label("选择月份后，点击上方按钮计算工资。", 420)
+        result_card.add_widget(self.salary_result)
+        c.add_widget(result_card)
+        c.add_widget(self.label(
+            "固定工资参数沿用原代码：基本工资 2000、晚托 1000、全勤 100、教师资格证补贴 400。",
+            58, COLORS["text_secondary"], "11sp"
+        ))
         return c
 
     def calculate_salary(self):
@@ -2353,29 +2402,56 @@ class CourseApp(App):
             self.notice("计算失败", str(exc))
 
     def export_content(self):
-        c=self.column(dp(10));c.padding=dp(8)
-        c.add_widget(self.label(
-            "导出 Excel 和 JSON 时可选择手机保存位置；恢复 JSON 时可从手机文件中选择备份。",
-            100
+        c = self.column(dp(10))
+        c.padding = [dp(8), dp(10), dp(8), dp(14)]
+
+        data_card = Surface(
+            orientation="vertical", padding=dp(12), spacing=dp(8),
+            size_hint_y=None, height=dp(380), bg=COLORS["surface"], radius=16
+        )
+        data_card.add_widget(self.section_title("数据导入与备份"))
+        data_card.add_widget(self.label(
+            "导出 Excel / JSON 时可选择手机保存位置；恢复 JSON 时可从手机文件中选择备份。",
+            48, COLORS["text_secondary"], "12sp"
         ))
-        c.add_widget(self.button("导出全部课程记录 Excel",self.export_records,54))
-        c.add_widget(self.button("从 Excel 导入课程记录",self.choose_excel_import,54,"green"))
-        c.add_widget(self.label("Excel 导入采用追加方式，不覆盖已有课程；完全相同的记录会自动跳过。",54,COLORS["text_secondary"],"12sp"))
-        c.add_widget(self.button("导出 JSON 备份文件",self.backup_json,54))
-        c.add_widget(self.button("从 JSON 备份恢复",self.restore_json,54))
-        c.add_widget(self.section_title("软件更新"))
-        c.add_widget(self.label(f"当前版本：{APP_VERSION}。更新来自项目 GitHub Releases；安装新版时不要卸载旧版。", 64))
-        c.add_widget(self.button("检查软件更新", self.check_for_updates, 50, "green"))
-        c.add_widget(self.section_title("节假日设置"))
+        data_card.add_widget(self.button("导出全部课程记录 Excel", self.export_records, 44, "blue"))
+        data_card.add_widget(self.button("从 Excel 导入课程记录", self.choose_excel_import, 44, "green"))
+        data_card.add_widget(self.label(
+            "Excel 导入采用追加方式，不覆盖已有课程；完全相同的记录会自动跳过。",
+            40, COLORS["text_secondary"], "11sp"
+        ))
+        data_card.add_widget(self.button("导出 JSON 备份文件", self.backup_json, 44, "soft"))
+        data_card.add_widget(self.button("从 JSON 备份恢复", self.restore_json, 44, "gray"))
+        c.add_widget(data_card)
+
+        update_card = Surface(
+            orientation="vertical", padding=dp(12), spacing=dp(7),
+            size_hint_y=None, height=dp(170), bg=COLORS["surface"], radius=16
+        )
+        update_card.add_widget(self.section_title("软件更新"))
+        update_card.add_widget(self.label(
+            f"当前版本：{APP_VERSION}。更新来自项目 GitHub Releases；安装新版时不要卸载旧版。",
+            42, COLORS["text_secondary"], "11sp"
+        ))
+        update_card.add_widget(self.button("检查软件更新", self.check_for_updates, 42, "green"))
+        c.add_widget(update_card)
+
+        holiday_card = Surface(
+            orientation="vertical", padding=dp(12), spacing=dp(7),
+            size_hint_y=None, height=dp(242), bg=COLORS["surface"], radius=16
+        )
+        holiday_card.add_widget(self.section_title("节假日设置"))
         holiday_text = "、".join(x.isoformat() for x in sorted(self.holidays))
-        self.holiday_field = Field("已选择的节假日", holiday_text,
-                                   "请点击下方日历按钮选择日期")
+        self.holiday_field = Field("已选择的节假日", holiday_text, "请点击下方日历按钮选择日期")
         self.holiday_field.input.readonly = True
-        c.add_widget(self.holiday_field)
-        c.add_widget(self.button("打开日历选择节假日（可多选）", self.open_holiday_calendar, 48))
-        c.add_widget(self.button("保存节假日设置", self.save_holiday_config, 48))
-        self.export_status=self.label("",90);c.add_widget(self.export_status)
+        holiday_card.add_widget(self.holiday_field)
+        holiday_card.add_widget(self.button("打开日历选择节假日（可多选）", self.open_holiday_calendar, 42, "soft"))
+        holiday_card.add_widget(self.button("保存节假日设置", self.save_holiday_config, 42, "blue"))
+        c.add_widget(holiday_card)
+        self.export_status = self.label("", 60)
+        c.add_widget(self.export_status)
         return c
+
     def check_for_updates(self, silent=False):
         """后台检查 GitHub Releases；只提示并打开发布页，不自动安装。"""
         if getattr(self, "_update_check_running", False):
