@@ -1123,6 +1123,15 @@ class CourseApp(App):
 
 
     def notice(self, title, message):
+        """延迟到当前事件处理结束后再创建弹窗，避免 Kivy Builder 重入。"""
+        title_text = str(title)
+        message_text = str(message)
+        Clock.schedule_once(
+            lambda _dt: self._show_notice(title_text, message_text),
+            0
+        )
+
+    def _show_notice(self, title, message):
         """根据提示类型显示蓝白薄荷绿风格弹窗。"""
 
         title_text = str(title)
@@ -1224,6 +1233,7 @@ class CourseApp(App):
             size_hint=(0.88, None),
             height=dp(250),
             auto_dismiss=False,
+            background="",
             background_color=colors["background"],
             separator_color=colors["separator"]
         )
@@ -2254,42 +2264,73 @@ class CourseApp(App):
         self.t_subject.input.text="数学"
 
     def salary_content(self):
-        c = self.column(dp(10))
-        c.padding = [dp(8), dp(10), dp(8), dp(14)]
+        """工资统计页面：卡片高度随内容自动伸展，避免 Android 上文字和控件重叠。"""
+        c = self.column(dp(12))
+        c.padding = [dp(8), dp(10), dp(8), dp(18)]
+
+        # 统计月份卡片：不再使用固定高度，按标题、输入框和按钮实际高度计算。
         query = Surface(
-            orientation="vertical", padding=dp(12), spacing=dp(8),
-            size_hint_y=None, height=dp(280), bg=COLORS["surface"], radius=16
+            orientation="vertical",
+            padding=[dp(12), dp(12), dp(12), dp(12)],
+            spacing=dp(9),
+            size_hint_y=None,
+            bg=COLORS["surface"],
+            radius=16
         )
+        query.bind(minimum_height=query.setter("height"))
         query.add_widget(self.section_title("统计月份"))
+
         self.sal_year = Field("年份", str(date.today().year))
         self.sal_month = Field("月份", str(date.today().month))
         query.add_widget(self.sal_year)
         query.add_widget(self.sal_month)
-        query.add_widget(self.button("计算工资并导出明细", self.calculate_salary, 46, "blue"))
+        query.add_widget(self.button(
+            "计算工资并导出明细", self.calculate_salary, 46, "blue"
+        ))
         c.add_widget(query)
 
+        # 加班说明卡片：说明文字自动换行并撑开卡片。
         overtime_note = Surface(
-            orientation="vertical", padding=dp(12), spacing=dp(4),
-            size_hint_y=None, height=dp(94), bg=(0.91, 0.96, 1, 1), radius=14
+            orientation="vertical",
+            padding=[dp(12), dp(10), dp(12), dp(10)],
+            spacing=dp(6),
+            size_hint_y=None,
+            bg=(0.91, 0.96, 1, 1),
+            radius=14
         )
-        overtime_note.add_widget(self.label("加班统计", 22, COLORS["primary_dark"], "13sp"))
+        overtime_note.bind(minimum_height=overtime_note.setter("height"))
+        overtime_note.add_widget(self.label(
+            "加班统计", color=COLORS["primary_dark"], font_size="13sp"
+        ))
         overtime_note.add_widget(self.label(
             "自动读取课程记录中的三倍课时；三倍课时大于 0 即视为加班，无需单独录入。",
-            40, COLORS["text_secondary"], "12sp"
+            color=COLORS["text_secondary"], font_size="12sp"
         ))
         c.add_widget(overtime_note)
 
+        # 统计结果可能包含多条加班明细，使用自适应高度，允许完整滚动查看。
         result_card = Surface(
-            orientation="vertical", padding=dp(12), spacing=dp(6),
-            size_hint_y=None, height=dp(500), bg=COLORS["surface"], radius=16
+            orientation="vertical",
+            padding=[dp(12), dp(12), dp(12), dp(12)],
+            spacing=dp(8),
+            size_hint_y=None,
+            bg=COLORS["surface"],
+            radius=16
         )
+        result_card.bind(minimum_height=result_card.setter("height"))
         result_card.add_widget(self.section_title("工资统计结果"))
-        self.salary_result = self.label("选择月份后，点击上方按钮计算工资。", 420)
+        self.salary_result = self.label(
+            "选择月份后，点击上方按钮计算工资。",
+            color=COLORS["text"],
+            font_size="13sp"
+        )
         result_card.add_widget(self.salary_result)
         c.add_widget(result_card)
+
         c.add_widget(self.label(
             "固定工资参数沿用原代码：基本工资 2000、晚托 1000、全勤 100、教师资格证补贴 400。",
-            58, COLORS["text_secondary"], "11sp"
+            color=COLORS["text_secondary"],
+            font_size="11sp"
         ))
         return c
 
@@ -2827,7 +2868,14 @@ class CourseApp(App):
             rows = import_records(path)
             self._preview_excel_import(rows)
         except Exception as exc:
-            self.notice("Excel 导入检查失败", str(exc))
+            # 保留完整异常，方便区分文件格式、工作表字段和依赖问题。
+            import traceback
+            print("[ExcelImport] Excel 导入检查失败：", repr(exc), flush=True)
+            traceback.print_exc()
+            self.notice(
+                "Excel 导入检查失败",
+                f"{type(exc).__name__}: {exc}\n\n请检查文件是否为有效的 .xlsx 课程记录表。"
+            )
 
     def _load_excel_bytes(self, raw):
         try:
@@ -2835,7 +2883,13 @@ class CourseApp(App):
             rows = import_records(BytesIO(raw))
             self._preview_excel_import(rows)
         except Exception as exc:
-            self.notice("Excel 导入检查失败", str(exc))
+            import traceback
+            print("[ExcelImport] Excel 字节导入检查失败：", repr(exc), flush=True)
+            traceback.print_exc()
+            self.notice(
+                "Excel 导入检查失败",
+                f"{type(exc).__name__}: {exc}\n\n请检查文件是否为有效的 .xlsx 课程记录表。"
+            )
 
     def _preview_excel_import(self, rows):
         """Show a high-contrast, scrollable preview before importing records."""
@@ -2937,7 +2991,7 @@ class CourseApp(App):
             content=root,
             size_hint=(.93, .78),
             auto_dismiss=False,
-            background="atlas://data/images/defaulttheme/modal",
+            background="",  # 不依赖 Kivy 默认 modal atlas，避免 Android/打包环境缺少纹理
             background_color=(1, 1, 1, 1),
             separator_color=(0.78, 0.84, 0.92, 1)
         )
