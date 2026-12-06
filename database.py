@@ -14,8 +14,10 @@
 """
 
 import sqlite3
+import uuid
+
 from pathlib import Path
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from contextlib import contextmanager
 
 
@@ -35,7 +37,7 @@ COLUMNS = [
     "任课老师",
 ]
 
-DB_VERSION = 1
+DB_VERSION = 2
 DEFAULT_BACKUP_COUNT = 20
 
 
@@ -89,6 +91,38 @@ class Database:
     # 初始化数据库
     # -------------------------------------------------
 
+    @staticmethod
+    def _utc_now():
+        """返回统一的 UTC 时间，便于多设备同步。"""
+        return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    def _backup_connection(self, conn):
+        """
+        使用 SQLite 原生 backup API 创建迁移前快照。
+        不直接复制数据库文件，兼容 WAL 模式。
+        """
+        backup_dir = self.path.parent / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        backup_path = backup_dir / f"course_manager_pre_v2_{timestamp}.db"
+
+        destination = None
+
+        try:
+            destination = sqlite3.connect(str(backup_path))
+            conn.backup(destination)
+            destination.commit()
+        except Exception:
+            if backup_path.exists():
+                backup_path.unlink()
+            raise
+        finally:
+            if destination is not None:
+                destination.close()
+
+        return str(backup_path)
+
     def _initialize(self):
 
         with self.connect() as conn:
@@ -96,6 +130,36 @@ class Database:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
 
+            current_version = conn.execute(
+                "PRAGMA user_version"
+            ).fetchone()[0]
+
+            if current_version > DB_VERSION:
+                raise RuntimeError(
+                    "数据库版本高于当前软件版本，"
+                    "请使用较新版本的软件打开。"
+                )
+
+            # 判断是否已经存在旧数据库
+            table_exists = conn.execute("""
+                SELECT 1
+                FROM sqlite_master
+                WHERE type = 'table' AND name = 'records'
+            """).fetchone() is not None
+
+            old_record_count = 0
+
+            if table_exists:
+                old_record_count = conn.execute(
+                    "SELECT COUNT(*) FROM records"
+                ).fetchone()[0]
+
+            # 旧数据库升级前必须先备份
+            if current_version < DB_VERSION and old_record_count > 0:
+                backup_path = self._backup_connection(conn)
+                print(f"数据库迁移前备份：{backup_path}")
+
+            # 创建课程表
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS records (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -111,11 +175,16 @@ class Database:
                     学生姓名 TEXT,
                     学科 TEXT,
                     年级 TEXT,
-                    任课老师 TEXT
+                    任课老师 TEXT,
+                    cloud_id TEXT,
+                    updated_at TEXT,
+                    deleted_at TEXT,
+                    sync_status TEXT NOT NULL DEFAULT 'pending',
+                    device_id TEXT
                 )
             """)
 
-            # 检查数据库字段，兼容旧版本
+            # 检查现有字段，兼容旧版本数据库
             existing = {
                 row["name"]
                 for row in conn.execute(
@@ -137,17 +206,75 @@ class Database:
                 "学科": "TEXT",
                 "年级": "TEXT",
                 "任课老师": "TEXT",
+
+                # 云同步字段
+                "cloud_id": "TEXT",
+                "updated_at": "TEXT",
+                "deleted_at": "TEXT",
+                "sync_status": "TEXT NOT NULL DEFAULT 'pending'",
+                "device_id": "TEXT",
             }
 
             for name, data_type in column_types.items():
 
                 if name not in existing:
-
                     conn.execute(
                         f'ALTER TABLE records ADD COLUMN "{name}" {data_type}'
                     )
 
-            # 常用查询索引
+            # 为旧记录补充同步信息
+            now = self._utc_now()
+
+            rows = conn.execute("""
+                SELECT id, cloud_id, updated_at, sync_status
+                FROM records
+                ORDER BY id
+            """).fetchall()
+
+            used_cloud_ids = set()
+
+            for row in rows:
+
+                cloud_id = row["cloud_id"]
+
+                # UUID 不存在或重复时重新生成
+                if not cloud_id or cloud_id in used_cloud_ids:
+                    cloud_id = str(uuid.uuid4())
+
+                    conn.execute("""
+                        UPDATE records
+                        SET cloud_id = ?
+                        WHERE id = ?
+                    """, (cloud_id, row["id"]))
+
+                used_cloud_ids.add(cloud_id)
+
+                # 补充更新时间
+                if not row["updated_at"]:
+                    conn.execute("""
+                        UPDATE records
+                        SET updated_at = ?
+                        WHERE id = ?
+                    """, (now, row["id"]))
+
+                # 旧记录首次迁移时全部进入待同步状态
+                if not row["sync_status"]:
+                    conn.execute("""
+                        UPDATE records
+                        SET sync_status = 'pending'
+                        WHERE id = ?
+                    """, (row["id"],))
+
+            # 创建同步状态表
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS sync_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT,
+                    updated_at TEXT
+                )
+            """)
+
+            # 原有查询索引
             conn.execute("""
                 CREATE INDEX IF NOT EXISTS idx_records_date
                 ON records (日期)
@@ -158,16 +285,47 @@ class Database:
                 ON records (日期, 开始时间)
             """)
 
-            current_version = conn.execute(
-                "PRAGMA user_version"
+            # 云同步索引
+            conn.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_records_cloud_id
+                ON records (cloud_id)
+            """)
+
+            conn.execute("""
+                CREATE INDEX IF NOT EXISTS idx_records_sync_status
+                ON records (sync_status)
+            """)
+
+            # 确认迁移没有丢失记录
+            new_record_count = conn.execute(
+                "SELECT COUNT(*) FROM records"
             ).fetchone()[0]
 
-            if current_version > DB_VERSION:
+            if new_record_count != old_record_count:
                 raise RuntimeError(
-                    "数据库版本高于当前软件版本，"
-                    "请使用较新版本的软件打开。"
+                    "数据库迁移失败："
+                    f"迁移前 {old_record_count} 条，"
+                    f"迁移后 {new_record_count} 条。"
                 )
 
+            # 确认 UUID 完整且唯一
+            uuid_result = conn.execute("""
+                SELECT
+                    COUNT(*) AS total,
+                    COUNT(cloud_id) AS uuid_count,
+                    COUNT(DISTINCT cloud_id) AS unique_count
+                FROM records
+            """).fetchone()
+
+            if (
+                uuid_result["total"] != uuid_result["uuid_count"]
+                or uuid_result["total"] != uuid_result["unique_count"]
+            ):
+                raise RuntimeError(
+                    "数据库迁移失败：课程 UUID 存在缺失或重复。"
+                )
+
+            # 所有步骤成功后才更新数据库版本
             conn.execute(
                 f"PRAGMA user_version = {DB_VERSION}"
             )
@@ -176,53 +334,9 @@ class Database:
     # 数据库完整性检查
     # -------------------------------------------------
 
-    def add_records_bulk(self, rows):
-        """Append imported records in one transaction; never replaces existing data."""
-        if not rows:
-            return 0, 0
-
-        numeric_columns = {"正常课时", "三倍课时", "总课时", "学生人数"}
-
-        def value_key(value, column):
-            if value is None or value == "":
-                return ""
-            if column in numeric_columns:
-                try:
-                    number = float(value)
-                    return str(int(number)) if number.is_integer() else f"{number:.6f}".rstrip("0").rstrip(".")
-                except (TypeError, ValueError):
-                    pass
-            return str(value).strip()
-
-        columns_sql = ",".join('"' + name + '"' for name in COLUMNS)
-        placeholders = ",".join("?" for _ in COLUMNS)
-        inserted = skipped = 0
-        with self.connect() as connection:
-            existing_rows = connection.execute(
-                f"SELECT {columns_sql} FROM records"
-            ).fetchall()
-            existing = {
-                tuple(value_key(row[index], column) for index, column in enumerate(COLUMNS))
-                for row in existing_rows
-            }
-            batch = []
-            for row in rows:
-                values = [row.get(column, "") for column in COLUMNS]
-                key = tuple(value_key(value, column) for value, column in zip(values, COLUMNS))
-                if key in existing:
-                    skipped += 1
-                    continue
-                existing.add(key)
-                batch.append(values)
-            if batch:
-                connection.executemany(
-                    f"INSERT INTO records({columns_sql}) VALUES({placeholders})",
-                    batch
-                )
-                inserted = len(batch)
-        return inserted, skipped
 
     def integrity_check(self):
+        """检查 SQLite 数据库完整性。"""
 
         with self.connect() as conn:
 
@@ -231,6 +345,117 @@ class Database:
             ).fetchone()[0]
 
         return result
+
+    def add_records_bulk(self, rows):
+        """批量导入课程，保留原有去重逻辑并生成云同步信息。"""
+
+        if not rows:
+            return 0, 0
+
+        numeric_columns = {
+            "正常课时", "三倍课时", "总课时", "学生人数"
+        }
+
+        def value_key(value, column):
+            if value is None or value == "":
+                return ""
+
+            if column in numeric_columns:
+                try:
+                    number = float(value)
+                    return (
+                        str(int(number))
+                        if number.is_integer()
+                        else f"{number:.6f}".rstrip("0").rstrip(".")
+                    )
+                except (TypeError, ValueError):
+                    pass
+
+            return str(value).strip()
+
+        columns_sql = ",".join(
+            f'"{name}"' for name in COLUMNS
+        )
+
+        all_columns = COLUMNS + [
+            "cloud_id",
+            "updated_at",
+            "deleted_at",
+            "sync_status",
+            "device_id",
+        ]
+
+        insert_columns = ",".join(
+            f'"{name}"' for name in all_columns
+        )
+
+        placeholders = ",".join("?" for _ in all_columns)
+
+        inserted = 0
+        skipped = 0
+
+        with self.connect() as connection:
+
+            # 仅使用未删除课程进行去重。
+            # 已软删除的课程允许重新导入。
+            existing_rows = connection.execute(
+                f"""
+                SELECT {columns_sql}
+                FROM records
+                WHERE deleted_at IS NULL
+                """
+            ).fetchall()
+
+            existing = {
+                tuple(
+                    value_key(row[index], column)
+                    for index, column in enumerate(COLUMNS)
+                )
+                for row in existing_rows
+            }
+
+            batch = []
+
+            for row in rows:
+
+                values = [
+                    row.get(column, "")
+                    for column in COLUMNS
+                ]
+
+                key = tuple(
+                    value_key(value, column)
+                    for value, column in zip(values, COLUMNS)
+                )
+
+                if key in existing:
+                    skipped += 1
+                    continue
+
+                existing.add(key)
+
+                batch.append(
+                    values + [
+                        str(uuid.uuid4()),
+                        self._utc_now(),
+                        None,
+                        "pending",
+                        row.get("device_id"),
+                    ]
+                )
+
+            if batch:
+                connection.executemany(
+                    f"""
+                    INSERT INTO records ({insert_columns})
+                    VALUES ({placeholders})
+                    """,
+                    batch
+                )
+
+                inserted = len(batch)
+
+        return inserted, skipped
 
     # -------------------------------------------------
     # 数据库备份
@@ -318,96 +543,141 @@ class Database:
     # -------------------------------------------------
 
     def add_record(self, row):
+        """新增课程，并自动生成云同步信息。"""
 
         values = [
             row.get(key, "")
             for key in COLUMNS
         ]
 
+        cloud_values = [
+            str(uuid.uuid4()),
+            self._utc_now(),
+            None,
+            "pending",
+            row.get("device_id"),
+        ]
+
+        all_columns = COLUMNS + [
+            "cloud_id",
+            "updated_at",
+            "deleted_at",
+            "sync_status",
+            "device_id",
+        ]
+
         fields = ",".join(
-            f'"{key}"' for key in COLUMNS
+            f'"{key}"' for key in all_columns
         )
 
         placeholders = ",".join(
-            "?" for _ in COLUMNS
+            "?" for _ in all_columns
         )
 
         with self.connect() as conn:
-
             conn.execute(
                 f"""
                 INSERT INTO records ({fields})
                 VALUES ({placeholders})
                 """,
-                values
+                values + cloud_values
             )
-
     # -------------------------------------------------
     # 查询课程
     # -------------------------------------------------
 
-    def get_records(self, keyword=""):
+    def get_records(self, keyword="", include_deleted=False):
+        """
+        查询课程记录。
+
+        默认排除软删除记录。
+        include_deleted=True 时返回全部记录，供完整备份和云同步使用。
+        """
+
+        conditions = []
+        params = []
+
+        if not include_deleted:
+            conditions.append("deleted_at IS NULL")
+
+        if keyword:
+            like = f"%{keyword}%"
+
+            search_columns = [
+                "学生姓名",
+                "学科",
+                "地点",
+                "年级",
+                "任课老师",
+            ]
+
+            search_condition = " OR ".join(
+                f'"{column}" LIKE ?'
+                for column in search_columns
+            )
+
+            conditions.append(f"({search_condition})")
+            params.extend([like] * len(search_columns))
+
+        where_sql = (
+            "WHERE " + " AND ".join(conditions)
+            if conditions
+            else ""
+        )
 
         with self.connect() as conn:
-
-            if keyword:
-
-                like = f"%{keyword}%"
-
-                search_columns = [
-                    "学生姓名",
-                    "学科",
-                    "地点",
-                    "年级",
-                    "任课老师",
-                ]
-
-                conditions = " OR ".join(
-                    f'"{column}" LIKE ?'
-                    for column in search_columns
-                )
-
-                rows = conn.execute(
-                    f"""
-                    SELECT * FROM records
-                    WHERE {conditions}
-                    ORDER BY 日期 DESC, 开始时间 DESC
-                    """,
-                    [like] * len(search_columns)
-                ).fetchall()
-
-            else:
-
-                rows = conn.execute("""
-                    SELECT * FROM records
-                    ORDER BY 日期 DESC, 开始时间 DESC
-                """).fetchall()
-
-        return [dict(row) for row in rows]
-
-    def get_records_by_date(self, d):
-
-        with self.connect() as conn:
-
-            rows = conn.execute("""
+            rows = conn.execute(
+                f"""
                 SELECT * FROM records
-                WHERE 日期 = ?
-                ORDER BY 开始时间
-            """, (d,)).fetchall()
+                {where_sql}
+                ORDER BY 日期 DESC, 开始时间 DESC
+                """,
+                params
+            ).fetchall()
 
         return [dict(row) for row in rows]
 
-    def get_month_records(self, year, month):
+    def get_records_by_date(self, d, include_deleted=False):
+        """按日期查询课程，默认排除软删除记录。"""
+
+        conditions = ["日期 = ?"]
+        params = [d]
+
+        if not include_deleted:
+            conditions.append("deleted_at IS NULL")
+
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM records
+                WHERE {" AND ".join(conditions)}
+                ORDER BY 开始时间
+                """,
+                params
+            ).fetchall()
+
+        return [dict(row) for row in rows]
+
+    def get_month_records(self, year, month, include_deleted=False):
+        """按月份查询课程，默认排除软删除记录。"""
 
         prefix = f"{year:04d}-{month:02d}"
 
-        with self.connect() as conn:
+        conditions = ["日期 LIKE ?"]
+        params = [prefix + "%"]
 
-            rows = conn.execute("""
+        if not include_deleted:
+            conditions.append("deleted_at IS NULL")
+
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
                 SELECT * FROM records
-                WHERE 日期 LIKE ?
+                WHERE {" AND ".join(conditions)}
                 ORDER BY 日期 DESC, 开始时间 DESC
-            """, (prefix + "%",)).fetchall()
+                """,
+                params
+            ).fetchall()
 
         return [dict(row) for row in rows]
 
@@ -416,6 +686,7 @@ class Database:
     # -------------------------------------------------
 
     def update_record(self, rid, row):
+        """修改课程，保留原 cloud_id 并标记为待同步。"""
 
         values = [
             row.get(key, "")
@@ -423,8 +694,8 @@ class Database:
         ]
 
         assignments = ", ".join(
-            f'"{key}" = ?'
-            for key in COLUMNS
+            f'"{column}" = ?'
+            for column in COLUMNS
         )
 
         with self.connect() as conn:
@@ -432,10 +703,22 @@ class Database:
             cursor = conn.execute(
                 f"""
                 UPDATE records
-                SET {assignments}
+                SET
+                    {assignments},
+                    cloud_id = CASE
+                        WHEN cloud_id IS NULL OR cloud_id = ''
+                        THEN ?
+                        ELSE cloud_id
+                    END,
+                    updated_at = ?,
+                    sync_status = 'pending'
                 WHERE id = ?
                 """,
-                values + [rid]
+                values + [
+                    str(uuid.uuid4()),
+                    self._utc_now(),
+                    rid,
+                ]
             )
 
             return cursor.rowcount > 0
@@ -444,7 +727,41 @@ class Database:
     # 删除课程
     # -------------------------------------------------
 
+    # -------------------------------------------------
+    # 删除课程
+    # -------------------------------------------------
+
+    def soft_delete_record(self, rid):
+        """
+        软删除课程。
+
+        不真正删除数据库记录，而是设置 deleted_at，
+        让云端同步时能够识别这条记录已经被删除。
+        """
+
+        now = self._utc_now()
+
+        with self.connect() as conn:
+
+            cursor = conn.execute("""
+                UPDATE records
+                SET
+                    deleted_at = ?,
+                    updated_at = ?,
+                    sync_status = 'pending'
+                WHERE id = ?
+                  AND deleted_at IS NULL
+            """, (now, now, rid))
+
+            return cursor.rowcount > 0
+
     def delete_record(self, rid):
+        """
+        物理删除课程。
+
+        暂时保留旧接口，避免影响现有代码。
+        云同步正式接入后，正常删除应改用 soft_delete_record。
+        """
 
         with self.connect() as conn:
 
@@ -460,6 +777,7 @@ class Database:
     # -------------------------------------------------
 
     def copy_week(self, target_monday):
+        """复制上一周课程，每条新课程生成独立的云同步 ID。"""
 
         if isinstance(target_monday, datetime):
             target_monday = target_monday.date()
@@ -480,6 +798,7 @@ class Database:
             rows = conn.execute("""
                 SELECT * FROM records
                 WHERE 日期 >= ? AND 日期 <= ?
+                  AND deleted_at IS NULL
                 ORDER BY 日期, 开始时间
             """, (start, end)).fetchall()
 
@@ -502,23 +821,38 @@ class Database:
                     timedelta(days=day_offset)
                 ).isoformat()
 
-                # 复制后生成新的数据库 ID
                 values = [
                     row.get(column, "")
                     for column in COLUMNS
                 ]
 
-                insert_rows.append(values)
+                insert_rows.append(
+                    values + [
+                        str(uuid.uuid4()),
+                        self._utc_now(),
+                        None,
+                        "pending",
+                        row.get("device_id"),
+                    ]
+                )
 
             if insert_rows:
 
+                all_columns = COLUMNS + [
+                    "cloud_id",
+                    "updated_at",
+                    "deleted_at",
+                    "sync_status",
+                    "device_id",
+                ]
+
                 fields = ",".join(
                     f'"{column}"'
-                    for column in COLUMNS
+                    for column in all_columns
                 )
 
                 placeholders = ",".join(
-                    "?" for _ in COLUMNS
+                    "?" for _ in all_columns
                 )
 
                 conn.executemany(
@@ -535,6 +869,10 @@ class Database:
     # 安全替换全部课程记录
     # -------------------------------------------------
 
+    # -------------------------------------------------
+    # 安全替换全部课程记录
+    # -------------------------------------------------
+
     def replace_records(self, rows, backup=True):
         """
         JSON 恢复时使用。
@@ -542,14 +880,33 @@ class Database:
         先验证数据，再备份旧数据库，
         最后在一个事务中完成替换。
 
-        如果插入过程中发生异常，
-        SQLite 会自动回滚，不会留下半份数据。
+        保留已有的：
+        - 数据库 ID
+        - cloud_id
+        - updated_at
+        - deleted_at
+        - sync_status
+        - device_id
+
+        旧版本 JSON 不包含同步字段时，
+        自动补充 UUID 和待同步状态。
         """
 
         if not isinstance(rows, list):
             raise ValueError("课程记录格式错误，必须是列表。")
 
         prepared = []
+        used_cloud_ids = set()
+
+        now = self._utc_now()
+
+        all_columns = COLUMNS + [
+            "cloud_id",
+            "updated_at",
+            "deleted_at",
+            "sync_status",
+            "device_id",
+        ]
 
         for index, row in enumerate(rows):
 
@@ -579,34 +936,69 @@ class Database:
                         f"第 {index + 1} 条记录的 ID 无效。"
                     )
 
-            prepared.append((record_id, values))
+            # 保留原 UUID；旧 JSON 没有 UUID 时生成新 UUID
+            cloud_id = row.get("cloud_id")
+
+            if not cloud_id:
+                cloud_id = str(uuid.uuid4())
+            else:
+                cloud_id = str(cloud_id).strip()
+
+            if not cloud_id:
+                cloud_id = str(uuid.uuid4())
+
+            if cloud_id in used_cloud_ids:
+                raise ValueError(
+                    f"第 {index + 1} 条记录的 cloud_id 重复。"
+                )
+
+            used_cloud_ids.add(cloud_id)
+
+            updated_at = row.get("updated_at") or now
+
+            deleted_at = row.get("deleted_at")
+
+            sync_status = row.get("sync_status") or "pending"
+
+            device_id = row.get("device_id")
+
+            prepared.append((
+                record_id,
+                values + [
+                    cloud_id,
+                    updated_at,
+                    deleted_at,
+                    sync_status,
+                    device_id,
+                ]
+            ))
 
         # 在破坏旧数据前创建快照
         if backup:
             self.create_backup()
 
+        fields = ",".join(
+            f'"{column}"'
+            for column in all_columns
+        )
+
+        placeholders = ",".join(
+            "?" for _ in all_columns
+        )
+
+        normal_sql = f"""
+            INSERT INTO records ({fields})
+            VALUES ({placeholders})
+        """
+
+        with_id_sql = f"""
+            INSERT INTO records (id, {fields})
+            VALUES (?, {placeholders})
+        """
+
         with self.connect() as conn:
 
             conn.execute("DELETE FROM records")
-
-            fields = ",".join(
-                f'"{column}"'
-                for column in COLUMNS
-            )
-
-            placeholders = ",".join(
-                "?" for _ in COLUMNS
-            )
-
-            normal_sql = f"""
-                INSERT INTO records ({fields})
-                VALUES ({placeholders})
-            """
-
-            with_id_sql = f"""
-                INSERT INTO records (id, {fields})
-                VALUES (?, {placeholders})
-            """
 
             for record_id, values in prepared:
 

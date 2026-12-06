@@ -44,6 +44,7 @@ else:
     print("警告：未找到 fonts/NotoSansCJK-Regular.ttc，中文可能显示为方框。")
 
 from database import Database, COLUMNS
+from restore_validation import validate_restore_records
 from calculations import (
     calculate_one_record, salary_for_month, parse_date,
     load_holidays, save_holidays, set_holidays, DEFAULT_HOLIDAYS
@@ -1239,6 +1240,19 @@ class CourseApp(App):
         )
 
         btn.bind(on_release=pop.dismiss)
+
+        # 新提示出现时，自动关闭上一个提示弹窗。
+        previous = getattr(self, "_active_notice_popup", None)
+        if previous is not None:
+            previous.dismiss()
+
+        self._active_notice_popup = pop
+
+        def clear_active_notice(instance):
+            if getattr(self, "_active_notice_popup", None) is instance:
+                self._active_notice_popup = None
+
+        pop.bind(on_dismiss=clear_active_notice)
         pop.open()
 
 
@@ -2055,7 +2069,7 @@ class CourseApp(App):
         cancel.bind(on_release=popup.dismiss)
 
         def do_delete(*_):
-            self.db.delete_record(rid)
+            self.db.soft_delete_record(rid)
             popup.dismiss()
             self.refresh_records()
 
@@ -2442,6 +2456,283 @@ class CourseApp(App):
         except Exception as exc:
             self.notice("计算失败", str(exc))
 
+
+    def _cloud_paths(self):
+        """百度网盘凭证仅保存在应用私有目录。"""
+        cloud_dir = Path(app_data_dir()) / "cloud"
+        cloud_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(cloud_dir, 0o700)
+        return {
+            "directory": cloud_dir,
+            "config": cloud_dir / "config.json",
+            "token": cloud_dir / "token.json",
+            "state": cloud_dir / "state.json",
+        }
+
+    def open_cloud_config(self):
+        """打开百度网盘配置与授权入口。"""
+        paths = self._cloud_paths()
+        saved_key = ""
+
+        if paths["config"].exists():
+            try:
+                saved = json.loads(paths["config"].read_text(encoding="utf-8"))
+                saved_key = saved.get("client_id", "")
+            except Exception:
+                pass
+
+        root = BoxLayout(
+            orientation="vertical",
+            spacing=dp(10),
+            padding=dp(14)
+        )
+
+        self._cloud_key_field = Field(
+            "百度网盘 AppKey",
+            saved_key,
+            "填写百度开放平台应用的 AppKey"
+        )
+        self._cloud_secret_field = Field(
+            "百度网盘 SecretKey",
+            "",
+            "首次配置时填写；已配置时留空表示沿用原值"
+        )
+        self._cloud_secret_field.input.password = True
+
+        root.add_widget(self._cloud_key_field)
+        root.add_widget(self._cloud_secret_field)
+
+        tip = Label(
+            text="凭证只保存在本机应用私有目录，不会写入 APK 或上传到云端。",
+            font_name="ChineseFont",
+            font_size="11sp",
+            color=COLORS["text_secondary"],
+            size_hint_y=None,
+            height=dp(42),
+            halign="left",
+            valign="middle"
+        )
+        tip.bind(size=lambda w, *_: setattr(w, "text_size", w.size))
+        root.add_widget(tip)
+
+        actions = BoxLayout(
+            size_hint_y=None,
+            height=dp(46),
+            spacing=dp(10)
+        )
+        popup = Popup(
+            title="百度网盘配置与授权",
+            title_font="ChineseFont",
+            title_size="17sp",
+            content=root,
+            size_hint=(.92, .58),
+            auto_dismiss=False,
+            background="",
+            background_color=(1, 1, 1, 1),
+            separator_color=(0.78, 0.84, 0.92, 1)
+        )
+
+        cancel = Button(
+            text="取消",
+            font_name="ChineseFont",
+            background_normal="",
+            background_down="",
+            background_color=(0.90, 0.93, 0.97, 1),
+            color=COLORS["text"]
+        )
+        start = Button(
+            text="保存并开始授权",
+            font_name="ChineseFont",
+            background_normal="",
+            background_down="",
+            background_color=COLORS["primary"],
+            color=(1, 1, 1, 1)
+        )
+        cancel.bind(on_release=lambda *_: popup.dismiss())
+        start.bind(
+            on_release=lambda *_: self._save_and_start_cloud_authorization(popup)
+        )
+        actions.add_widget(cancel)
+        actions.add_widget(start)
+        root.add_widget(actions)
+        popup.open()
+
+    def _save_and_start_cloud_authorization(self, popup):
+        """保存配置、生成授权链接并打开系统浏览器。"""
+        from cloud_backup import CloudBackupClient
+
+        paths = self._cloud_paths()
+        client_id = self._cloud_key_field.text
+        client_secret = self._cloud_secret_field.text
+
+        if not client_secret and paths["config"].exists():
+            try:
+                old_config = json.loads(
+                    paths["config"].read_text(encoding="utf-8")
+                )
+                client_secret = old_config.get("client_secret", "")
+            except Exception:
+                pass
+
+        try:
+            CloudBackupClient.save_config(
+                paths["config"],
+                client_id,
+                client_secret
+            )
+            client = CloudBackupClient(
+                paths["config"],
+                paths["token"]
+            )
+            authorize_url = client.build_authorize_url(paths["state"])
+
+            if platform == "android":
+                from jnius import autoclass
+                Intent = autoclass("android.content.Intent")
+                Uri = autoclass("android.net.Uri")
+                PythonActivity = autoclass(
+                    "org.kivy.android.PythonActivity"
+                )
+                intent = Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse(authorize_url)
+                )
+                PythonActivity.mActivity.startActivity(intent)
+            else:
+                opened = webbrowser.open(authorize_url)
+                if not opened:
+                    raise RuntimeError("无法打开浏览器，请检查系统浏览器设置。")
+
+            popup.dismiss()
+            self._open_cloud_code_dialog()
+
+        except Exception as exc:
+            self.notice("百度网盘授权失败", str(exc))
+
+    def _open_cloud_code_dialog(self):
+        """接收用户从百度授权回调页面复制的 code 和 state。"""
+        root = BoxLayout(
+            orientation="vertical",
+            spacing=dp(10),
+            padding=dp(14)
+        )
+
+        code_field = Field(
+            "授权 code",
+            "",
+            "粘贴授权成功页面 URL 中的 code 参数"
+        )
+        state_field = Field(
+            "授权 state",
+            "",
+            "粘贴同一 URL 中的 state 参数"
+        )
+        root.add_widget(code_field)
+        root.add_widget(state_field)
+
+        tip = Label(
+            text="请从授权成功页面的地址栏复制 code 和 state。不要把它们发送给他人。",
+            font_name="ChineseFont",
+            font_size="11sp",
+            color=COLORS["text_secondary"],
+            size_hint_y=None,
+            height=dp(44),
+            halign="left",
+            valign="middle"
+        )
+        tip.bind(size=lambda w, *_: setattr(w, "text_size", w.size))
+        root.add_widget(tip)
+
+        actions = BoxLayout(
+            size_hint_y=None,
+            height=dp(46),
+            spacing=dp(10)
+        )
+        popup = Popup(
+            title="完成百度网盘授权",
+            title_font="ChineseFont",
+            title_size="17sp",
+            content=root,
+            size_hint=(.92, .62),
+            auto_dismiss=False,
+            background="",
+            background_color=(1, 1, 1, 1),
+            separator_color=(0.78, 0.84, 0.92, 1)
+        )
+
+        cancel = Button(
+            text="稍后填写",
+            font_name="ChineseFont",
+            background_normal="",
+            background_down="",
+            background_color=(0.90, 0.93, 0.97, 1),
+            color=COLORS["text"]
+        )
+        submit = Button(
+            text="验证并保存授权",
+            font_name="ChineseFont",
+            background_normal="",
+            background_down="",
+            background_color=COLORS["primary"],
+            color=(1, 1, 1, 1)
+        )
+        cancel.bind(on_release=lambda *_: popup.dismiss())
+        submit.bind(
+            on_release=lambda *_: self._submit_cloud_authorization(
+                popup,
+                code_field.text,
+                state_field.text
+            )
+        )
+        actions.add_widget(cancel)
+        actions.add_widget(submit)
+        root.add_widget(actions)
+        popup.open()
+
+    def _submit_cloud_authorization(self, popup, code, state):
+        """在后台交换授权码，避免网络操作阻塞 Kivy UI。"""
+        if not code or not state:
+            self.notice("授权信息不完整", "请填写 code 和 state。")
+            return
+
+        from cloud_backup import CloudBackupClient
+
+        paths = self._cloud_paths()
+        popup.dismiss()
+
+        def worker():
+            try:
+                client = CloudBackupClient(
+                    paths["config"],
+                    paths["token"]
+                )
+                result = client.exchange_code(
+                    code,
+                    state,
+                    paths["state"]
+                )
+                message = (
+                    "百度网盘授权成功。\n"
+                    f"授权目录数量：{result['authorized_path_count']}\n"
+                    f"Token 有效期：{result['expires_in']} 秒"
+                )
+                Clock.schedule_once(
+                    lambda _dt: self.notice("百度网盘授权成功", message),
+                    0
+                )
+            except Exception as exc:
+                error_message = str(exc)
+                Clock.schedule_once(
+                    lambda _dt: self.notice("百度网盘授权失败", error_message),
+                    0
+                )
+
+        threading.Thread(
+            target=worker,
+            name="cloud-oauth",
+            daemon=True
+        ).start()
+
     def export_content(self):
         c = self.column(dp(10))
         c.padding = [dp(8), dp(10), dp(8), dp(14)]
@@ -2463,6 +2754,24 @@ class CourseApp(App):
         ))
         data_card.add_widget(self.button("导出 JSON 备份文件", self.backup_json, 44, "soft"))
         data_card.add_widget(self.button("从 JSON 备份恢复", self.restore_json, 44, "gray"))
+        data_card.add_widget(self.button("配置 / 授权百度网盘", self.open_cloud_config, 44, "blue"))
+        data_card.add_widget(self.label(
+            "首次使用需完成百度网盘授权；凭证保存在本机应用私有目录。",
+            36, COLORS["text_secondary"], "11sp"
+        ))
+        data_card.add_widget(self.button(
+            "备份到百度网盘",
+            self.upload_cloud_backup,
+            44,
+            "green"
+        ))
+        data_card.add_widget(self.button(
+            "从百度网盘恢复",
+            self.restore_cloud_backup,
+            44,
+            "blue"
+        ))
+        data_card.height = dp(560)
         c.add_widget(data_card)
 
         update_card = Surface(
@@ -3069,6 +3378,403 @@ class CourseApp(App):
 
         except Exception as exc:
             self.notice("导出失败", str(exc))
+    def upload_cloud_backup(self):
+        """将当前课程和配置备份上传到百度网盘。"""
+
+        if getattr(self, "_cloud_upload_running", False):
+            self.notice("正在上传", "云端备份正在上传，请稍候。")
+            return
+
+        paths = self._cloud_paths()
+
+        if not paths["config"].exists():
+            self.notice("尚未配置", "请先配置并授权百度网盘。")
+            return
+
+        if not paths["token"].exists():
+            self.notice("尚未授权", "请先完成百度网盘账号授权。")
+            return
+
+        try:
+            from cloud_backup import CloudBackupClient
+
+            client = CloudBackupClient(
+                paths["config"],
+                paths["token"]
+            )
+
+            # 在主线程读取当前数据，保持备份内容一致。
+            from cloud_backup import serialize_backup_data
+
+            raw = serialize_backup_data(
+                records=self.db.get_records(include_deleted=True),
+                templates=self.templates,
+                holidays=[
+                    x.isoformat()
+                    for x in sorted(self.holidays)
+                ],
+                created_at=datetime.now().isoformat(timespec="seconds"),
+            )
+
+            filename = (
+                "course_backup_"
+                + datetime.now().strftime("%Y%m%d_%H%M%S")
+                + ".json"
+            )
+
+        except Exception as exc:
+            self.notice("准备云端备份失败", str(exc))
+            return
+
+        self._cloud_upload_running = True
+        self.notice("正在备份", "正在将课程数据上传到百度网盘，请稍候。")
+
+        def worker():
+            try:
+                result = client.upload_bytes(raw, filename)
+                error = None
+            except Exception as exc:
+                result = None
+                error = str(exc)
+
+            def finish(_dt):
+                self._cloud_upload_running = False
+
+                if error:
+                    self.notice("云端备份失败", error)
+                    return
+
+                self.notice(
+                    "云端备份成功",
+                    f"文件：{result.get('name', filename)}\n"
+                    f"大小：{result.get('size', len(raw))} 字节"
+                )
+
+            Clock.schedule_once(finish, 0)
+
+        try:
+            threading.Thread(
+                target=worker,
+                daemon=True
+            ).start()
+        except Exception as exc:
+            self._cloud_upload_running = False
+            self.notice("无法启动上传", str(exc))
+
+    def restore_cloud_backup(self):
+        """从百度网盘获取备份列表。"""
+
+        if getattr(self, "_cloud_restore_running", False):
+            self.notice("正在处理", "云端备份操作正在进行，请稍候。")
+            return
+
+        paths = self._cloud_paths()
+
+        if not paths["config"].exists():
+            self.notice("尚未配置", "请先配置并授权百度网盘。")
+            return
+
+        if not paths["token"].exists():
+            self.notice("尚未授权", "请先完成百度网盘账号授权。")
+            return
+
+        try:
+            from cloud_backup import CloudBackupClient
+
+            client = CloudBackupClient(
+                paths["config"],
+                paths["token"]
+            )
+        except Exception as exc:
+            self.notice("云端配置异常", str(exc))
+            return
+
+        self._cloud_restore_running = True
+        self.notice("正在获取", "正在获取百度网盘备份列表，请稍候。")
+
+        def worker():
+            try:
+                backups = client.list_backups()
+                error = None
+            except Exception as exc:
+                backups = None
+                error = str(exc)
+
+            def finish(_dt):
+                self._cloud_restore_running = False
+
+                if error:
+                    self.notice("获取备份列表失败", error)
+                    return
+
+                if not backups:
+                    self.notice(
+                        "没有云端备份",
+                        "百度网盘应用目录中暂时没有课程管家备份文件。"
+                    )
+                    return
+
+                self._show_cloud_backup_list(backups)
+
+            Clock.schedule_once(finish, 0)
+
+        try:
+            threading.Thread(
+                target=worker,
+                daemon=True
+            ).start()
+        except Exception as exc:
+            self._cloud_restore_running = False
+            self.notice("无法启动", str(exc))
+
+    def _show_cloud_backup_list(self, backups):
+        """显示百度网盘中的课程备份列表。"""
+
+        root = BoxLayout(
+            orientation="vertical",
+            spacing=dp(8),
+            padding=dp(12)
+        )
+
+        tip = Label(
+            text="请选择要恢复的备份文件：",
+            font_name="ChineseFont",
+            font_size="13sp",
+            color=COLORS["text_secondary"],
+            size_hint_y=None,
+            height=dp(32),
+            halign="left",
+            valign="middle"
+        )
+        tip.bind(size=lambda w, *_: setattr(w, "text_size", w.size))
+        root.add_widget(tip)
+
+        scroll = ScrollView(
+            do_scroll_x=False,
+            bar_width=dp(5)
+        )
+
+        items_box = BoxLayout(
+            orientation="vertical",
+            spacing=dp(7),
+            size_hint_y=None
+        )
+        items_box.bind(
+            minimum_height=items_box.setter("height")
+        )
+
+        for item in backups:
+            name = item.get("name", "未知备份")
+            size = item.get("size", 0)
+
+            try:
+                size_text = f"{int(size) / 1024:.1f} KB"
+            except (TypeError, ValueError):
+                size_text = "大小未知"
+
+            try:
+                timestamp = int(item.get("mtime", 0))
+                time_text = (
+                    datetime.fromtimestamp(timestamp).strftime(
+                        "%Y-%m-%d %H:%M"
+                    )
+                    if timestamp > 0 else "时间未知"
+                )
+            except (TypeError, ValueError, OSError, OverflowError):
+                time_text = "时间未知"
+
+            button = Button(
+                text=f"{name}\n{time_text}  ·  {size_text}",
+                font_name="ChineseFont",
+                font_size="12sp",
+                halign="left",
+                valign="middle",
+                size_hint_y=None,
+                height=dp(66),
+                background_normal="",
+                background_down="",
+                background_color=(0.92, 0.95, 0.98, 1),
+                color=COLORS["text"]
+            )
+            button.bind(
+                size=lambda w, *_: setattr(
+                    w, "text_size", (w.width - dp(20), w.height)
+                )
+            )
+            button.bind(
+                on_release=lambda *_args, selected=item: (
+                    popup.dismiss(),
+                    self._confirm_cloud_restore(selected)
+                )
+            )
+            items_box.add_widget(button)
+
+        scroll.add_widget(items_box)
+        root.add_widget(scroll)
+
+        close_button = Button(
+            text="关闭",
+            font_name="ChineseFont",
+            font_size="14sp",
+            size_hint_y=None,
+            height=dp(44),
+            background_normal="",
+            background_down="",
+            background_color=(0.90, 0.93, 0.97, 1),
+            color=COLORS["text"]
+        )
+
+        popup = Popup(
+            title="百度网盘云端备份",
+            title_font="ChineseFont",
+            title_size="17sp",
+            content=root,
+            size_hint=(.94, .78),
+            auto_dismiss=False,
+            background="",
+            background_color=(1, 1, 1, 1),
+            separator_color=(0.78, 0.84, 0.92, 1)
+        )
+
+        close_button.bind(on_release=lambda *_: popup.dismiss())
+        root.add_widget(close_button)
+        popup.open()
+
+    def _confirm_cloud_restore(self, item):
+        """确认用户选择的云端备份。"""
+
+        root = BoxLayout(
+            orientation="vertical",
+            spacing=dp(12),
+            padding=dp(14)
+        )
+
+        name = item.get("name", "未知备份")
+
+        message = Label(
+            text=(
+                f"确定从百度网盘恢复以下备份吗？\n\n"
+                f"{name}\n\n"
+                "恢复将替换当前课程记录、课程模板和节假日配置。"
+                "恢复前会自动创建本地数据库快照。"
+            ),
+            font_name="ChineseFont",
+            font_size="13sp",
+            color=COLORS["text"],
+            halign="left",
+            valign="middle"
+        )
+        message.bind(size=lambda w, *_: setattr(w, "text_size", w.size))
+        root.add_widget(message)
+
+        actions = BoxLayout(
+            size_hint_y=None,
+            height=dp(46),
+            spacing=dp(10)
+        )
+
+        popup = Popup(
+            title="确认恢复云端备份",
+            title_font="ChineseFont",
+            title_size="17sp",
+            content=root,
+            size_hint=(.92, .48),
+            auto_dismiss=False,
+            background="",
+            background_color=(1, 1, 1, 1),
+            separator_color=(0.78, 0.84, 0.92, 1)
+        )
+
+        cancel = Button(
+            text="取消",
+            font_name="ChineseFont",
+            background_normal="",
+            background_down="",
+            background_color=(0.90, 0.93, 0.97, 1),
+            color=COLORS["text"]
+        )
+
+        confirm = Button(
+            text="下载并恢复",
+            font_name="ChineseFont",
+            background_normal="",
+            background_down="",
+            background_color=COLORS["primary"],
+            color=(1, 1, 1, 1)
+        )
+
+        cancel.bind(on_release=lambda *_: popup.dismiss())
+
+        confirm.bind(
+            on_release=lambda *_: (
+                popup.dismiss(),
+                self._download_cloud_backup(item)
+            )
+        )
+
+        actions.add_widget(cancel)
+        actions.add_widget(confirm)
+        root.add_widget(actions)
+        popup.open()
+
+    def _download_cloud_backup(self, item):
+        """后台下载云端备份，完成后调用原有恢复流程。"""
+
+        if getattr(self, "_cloud_restore_running", False):
+            self.notice("正在处理", "云端备份操作正在进行，请稍候。")
+            return
+
+        paths = self._cloud_paths()
+
+        try:
+            from cloud_backup import CloudBackupClient
+
+            client = CloudBackupClient(
+                paths["config"],
+                paths["token"]
+            )
+            fs_id = item.get("fs_id")
+            filename = item.get("name", "云端备份")
+        except Exception as exc:
+            self.notice("准备下载失败", str(exc))
+            return
+
+        self._cloud_restore_running = True
+        self.notice(
+            "正在下载",
+            f"正在下载备份文件：{filename}"
+        )
+
+        def worker():
+            try:
+                raw = client.download_bytes(fs_id)
+                data = json.loads(raw.decode("utf-8-sig"))
+                error = None
+            except Exception as exc:
+                data = None
+                error = str(exc)
+
+            def finish(_dt):
+                self._cloud_restore_running = False
+
+                if error:
+                    self.notice("云端备份下载失败", error)
+                    return
+
+                # 在 Kivy 主线程执行原有校验、快照和事务恢复流程。
+                self._restore_json_data(data)
+
+            Clock.schedule_once(finish, 0)
+
+        try:
+            threading.Thread(
+                target=worker,
+                daemon=True
+            ).start()
+        except Exception as exc:
+            self._cloud_restore_running = False
+            self.notice("无法启动下载", str(exc))
+
     def backup_json(self):
         """生成包含课程、模板和节假日配置的 JSON 备份。"""
 
@@ -3077,7 +3783,7 @@ class CourseApp(App):
         data = {
             "backup_version": 2,
             "created_at": datetime.now().isoformat(timespec="seconds"),
-            "records": self.db.get_records(),
+            "records": self.db.get_records(include_deleted=True),
             "templates": self.templates,
             "holidays": [
                 x.isoformat()
@@ -3180,12 +3886,7 @@ class CourseApp(App):
         """验证 JSON 数据，并安全恢复课程记录和配置。"""
 
         try:
-            if not isinstance(data, dict):
-                raise ValueError(
-                    "备份文件格式错误：根节点必须是对象。"
-                )
-
-            records = data.get("records", [])
+            records = validate_restore_records(data)
 
             templates = data.get(
                 "templates",
