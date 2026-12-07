@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import secrets
+import ssl
 import tempfile
 import time
 import urllib.error
@@ -12,12 +13,24 @@ import urllib.parse
 import urllib.request
 import uuid
 
+import certifi
+
 from datetime import datetime, timezone
 from pathlib import Path
 
 
 EXPECTED_FOLDER = "/apps/课程管家"
 USER_AGENT = "CourseManager/1.0 (Baidu Netdisk API)"
+
+
+def _open_url(request, timeout):
+    """使用 certifi CA 证书验证 HTTPS 服务器。"""
+    context = ssl.create_default_context(cafile=certifi.where())
+    return urllib.request.urlopen(
+        request,
+        timeout=timeout,
+        context=context
+    )
 
 FILE_API = "https://pan.baidu.com/rest/2.0/xpan/file"
 UPLOAD_API = "https://d.pcs.baidu.com/rest/2.0/pcs/superfile2"
@@ -138,7 +151,7 @@ class CloudBackupClient:
         )
 
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with _open_url(request, timeout=30) as response:
                 result = self._response_json(response.read())
 
         except urllib.error.HTTPError as exc:
@@ -155,8 +168,13 @@ class CloudBackupClient:
                 )
             )
 
-        except (urllib.error.URLError, TimeoutError, OSError):
-            raise CloudBackupError("交换 Token 时网络连接失败，请检查网络后重试。")
+        except urllib.error.URLError as exc:
+            reason = exc.reason
+            detail = "{}: {}".format(type(reason).__name__, reason)
+            raise CloudBackupError("交换 Token 网络错误：{}".format(detail))
+        except (TimeoutError, OSError) as exc:
+            detail = "{}: {}".format(type(exc).__name__, exc)
+            raise CloudBackupError("交换 Token 网络错误：{}".format(detail))
 
         if result.get("errno") != 0:
             raise CloudBackupError(
@@ -299,7 +317,7 @@ class CloudBackupClient:
         )
 
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with _open_url(request, timeout=self.timeout) as response:
                 return self._response_json(response.read())
 
         except urllib.error.HTTPError as exc:
@@ -326,7 +344,7 @@ class CloudBackupClient:
         )
 
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with _open_url(request, timeout=self.timeout) as response:
                 return response.read()
         except urllib.error.HTTPError as exc:
             raise CloudBackupError(
@@ -392,7 +410,7 @@ class CloudBackupClient:
         )
 
         try:
-            with urllib.request.urlopen(request, timeout=30) as response:
+            with _open_url(request, timeout=30) as response:
                 result = self._response_json(response.read())
         except urllib.error.HTTPError as exc:
             try:
