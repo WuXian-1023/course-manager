@@ -14,6 +14,8 @@ from kivy.uix.boxlayout import BoxLayout
 from kivy.graphics import Color, RoundedRectangle, Line
 from kivy.uix.gridlayout import GridLayout
 from kivy.uix.scrollview import ScrollView
+from kivy.effects.scroll import ScrollEffect
+from kivy.effects.dampedscroll import DampedScrollEffect
 from kivy.uix.widget import Widget
 from kivy.uix.label import Label
 from kivy.uix.image import Image
@@ -25,6 +27,7 @@ from kivy.uix.screenmanager import ScreenManager, Screen
 from kivy.utils import platform
 
 from updater import APP_VERSION, check_github_release, is_newer_version
+from ai import AIClient
 
 # 中文字体：优先使用项目内字体，保证 WSL 与 Android 打包后显示一致。
 BASE_DIR = Path(__file__).resolve().parent
@@ -478,6 +481,7 @@ class CourseApp(App):
     def build(self):
         os.makedirs(app_data_dir(), exist_ok=True)
         self.db = Database(os.path.join(app_data_dir(), "course_manager.db"))
+        self.ai_client = AIClient(provider="cloud")
         self.templates_path = os.path.join(app_data_dir(), "CourseTemplate.json")
         self.holidays_path = os.path.join(app_data_dir(), "holidays.json")
         self.templates = self.load_templates()
@@ -523,7 +527,8 @@ class CourseApp(App):
             ("calendar", "日历/课表"),
             ("templates", "课程模板"),
             ("salary", "工资统计"),
-            ("export", "导出/备份")
+            ("export", "导出/备份"),
+            ("ai", "AI 助手")
         ]:
             screen = Screen(name=name)
             screen.add_widget(self.page_shell(title, name))
@@ -791,6 +796,7 @@ class CourseApp(App):
             ("▤", "记录", "records"),
             ("▦", "日历", "calendar"),
             ("￥", "工资", "salary"),
+            ("✦", "AI", "ai"),
         ]
         for symbol, title, target in items:
             active = target == current_name
@@ -1019,24 +1025,69 @@ class CourseApp(App):
             "templates": self.templates_content,
             "salary": self.salary_content,
             "export": self.export_content,
+            "ai": self.ai_content,
         }
         content = builders.get(name, self.export_content)()
-        sv = ScrollView(
-            do_scroll_x=False, bar_width=dp(3),
-            scroll_type=["content", "bars"],
-            bar_color=(0.30, 0.53, 0.82, 0.55),
-            bar_inactive_color=(0.65, 0.75, 0.88, 0.18)
+
+        # 课程记录使用自己的独立滚动区域
+        # 避免两个纵向 ScrollView 嵌套
+        if name == "records":
+            root.add_widget(content)
+
+        else:
+            sv = ScrollView(
+                do_scroll_x=False,
+                do_scroll_y=True,
+
+                # 手机端手势识别
+                scroll_distance=dp(10),
+                scroll_timeout=200,
+
+                # 允许惯性滚动
+                effect_cls=DampedScrollEffect,
+
+                # 滚动条
+                bar_width=dp(4),
+                bar_margin=dp(2),
+
+                scroll_type=["content", "bars"],
+
+                bar_color=(0.22, 0.48, 0.85, 0.75),
+
+                bar_inactive_color=(
+                    0.65, 0.75, 0.88, 0.25
+                )
+            )
+
+            with sv.canvas.before:
+                Color(*COLORS["background"])
+
+                bg_rect = RoundedRectangle(
+                    pos=sv.pos,
+                    size=sv.size,
+                    radius=[dp(16)]
+                )
+
+            def sync_scroll_bg(*_):
+                bg_rect.pos = sv.pos
+                bg_rect.size = sv.size
+
+            sv.bind(
+                pos=sync_scroll_bg,
+                size=sync_scroll_bg
+            )
+
+            sv.add_widget(content)
+
+            root.add_widget(sv)
+
+        # 底部导航固定
+        root.add_widget(
+            self.bottom_nav(name)
         )
-        with sv.canvas.before:
-            Color(*COLORS["background"])
-            bg_rect = RoundedRectangle(pos=sv.pos, size=sv.size, radius=[dp(16)])
-        def sync_scroll_bg(*_):
-            bg_rect.pos, bg_rect.size = sv.pos, sv.size
-        sv.bind(pos=sync_scroll_bg, size=sync_scroll_bg)
-        sv.add_widget(content)
-        root.add_widget(sv)
-        root.add_widget(self.bottom_nav(name))
+
         return root
+
 
     def column(self, spacing=dp(8)):
         box = BoxLayout(orientation="vertical", spacing=spacing, size_hint_y=None)
@@ -1097,15 +1148,33 @@ class CourseApp(App):
         return widget
 
     def go(self, name):
+        """统一页面跳转。"""
+
+        # 点击底部 AI 直接打开智能助手
+        if name == "ai":
+
+            self.open_course_ai()
+
+            return
+
         self.sm.current = name
+
         if name == "home":
+
             self.refresh_home_stats()
+
         elif name == "records":
+
             self.refresh_records()
+
         elif name == "calendar":
+
             self.refresh_calendar()
+
         elif name == "templates":
+
             self.refresh_templates()
+
 
     def refresh_home_stats(self):
         """重新读取数据库并更新首页课程统计数字。"""
@@ -1181,45 +1250,91 @@ class CourseApp(App):
 
         box = BoxLayout(
             orientation="vertical",
-            padding=dp(16),
+            padding=dp(14),
             spacing=dp(12)
         )
 
-        # 弹窗内容区域背景
-        with box.canvas.before:
-            Color(*colors["background"])
-            bg_rect = RoundedRectangle(
-                pos=box.pos,
-                size=box.size,
-                radius=[dp(12)]
+        # 信息内容独立滚动
+        scroll = ScrollView(
+            do_scroll_x=False,
+            do_scroll_y=True,
+
+            scroll_distance=dp(8),
+            scroll_timeout=200,
+
+            effect_cls=ScrollEffect,
+
+            bar_width=dp(4),
+
+            scroll_type=["content", "bars"],
+
+            bar_color=(
+                .23, .49, .82, .75
+            ),
+
+            bar_inactive_color=(
+                .60, .72, .86, .25
             )
+        )
 
-        def sync_box_bg(*_):
-            bg_rect.pos = box.pos
-            bg_rect.size = box.size
+        content_card = Surface(
+            orientation="vertical",
+            size_hint_y=None,
 
-        box.bind(pos=sync_box_bg, size=sync_box_bg)
+            padding=dp(12),
 
-        box.add_widget(AutoLabel(
+            bg=(1, 1, 1, .90),
+
+            radius=14
+        )
+
+        content_card.bind(
+            minimum_height=content_card.setter(
+                "height"
+            )
+        )
+
+        message_label = AutoLabel(
             text=str(message),
+
             font_name="ChineseFont",
             font_size="14sp",
-            color=COLORS["text"],
-            halign="left",
-            valign="middle",
-            size_hint_y=None,
-            height=dp(100)
-        ))
 
+            color=COLORS["text"],
+
+            halign="left",
+            valign="top",
+
+            size_hint_y=None,
+
+            line_height=1.15
+        )
+
+        content_card.add_widget(
+            message_label
+        )
+
+        scroll.add_widget(content_card)
+
+        box.add_widget(scroll)
+
+        # 固定在弹窗底部的确定按钮
         btn = Button(
             text="确定",
+
             font_name="ChineseFont",
-            font_size="14sp",
+            font_size="15sp",
+
+            bold=True,
+
             size_hint_y=None,
-            height=dp(44),
+            height=dp(46),
+
             background_normal="",
             background_down="",
+
             background_color=colors["button"],
+
             color=(1, 1, 1, 1)
         )
 
@@ -1227,34 +1342,484 @@ class CourseApp(App):
 
         pop = Popup(
             title=title_text,
+
             title_font="ChineseFont",
-            title_size="16sp",
+            title_size="17sp",
+
             title_color=COLORS["text"],
+
             content=box,
-            size_hint=(0.88, None),
-            height=dp(250),
+
+            size_hint=(.90, None),
+
+            height=min(
+                dp(300),
+                Window.height * .78
+            ),
+
             auto_dismiss=False,
+
             background="",
+
             background_color=colors["background"],
+
             separator_color=colors["separator"]
         )
 
-        btn.bind(on_release=pop.dismiss)
+        def resize_popup(*_):
 
-        # 新提示出现时，自动关闭上一个提示弹窗。
-        previous = getattr(self, "_active_notice_popup", None)
+            desired_height = (
+                content_card.height + dp(165)
+            )
+
+            pop.height = min(
+                max(dp(240), desired_height),
+                Window.height * .78
+            )
+
+        content_card.bind(
+            height=resize_popup
+        )
+
+        btn.bind(
+            on_release=pop.dismiss
+        )
+
+        previous = getattr(
+            self,
+            "_active_notice_popup",
+            None
+        )
+
         if previous is not None:
             previous.dismiss()
 
         self._active_notice_popup = pop
 
         def clear_active_notice(instance):
-            if getattr(self, "_active_notice_popup", None) is instance:
+
+            if getattr(
+                self,
+                "_active_notice_popup",
+                None
+            ) is instance:
+
                 self._active_notice_popup = None
 
-        pop.bind(on_dismiss=clear_active_notice)
+        pop.bind(
+            on_dismiss=clear_active_notice
+        )
+
         pop.open()
 
+        Clock.schedule_once(
+            resize_popup,
+            0.1
+        )
+
+
+
+    def open_course_ai(self):
+        """打开统一的课程智能助手。"""
+        try:
+            from course_ai.panel import open_panel
+
+            open_panel(self)
+
+        except Exception as exc:
+            self.notice(
+                "AI 助手加载失败",
+                str(exc)
+            )
+
+    def ai_content(self):
+        """现代化 AI 助手工作台。"""
+
+        c = self.column(dp(14))
+
+        c.padding = [
+            dp(4),
+            dp(6),
+            dp(4),
+            dp(20)
+        ]
+
+        title_font = (
+            "TitleFont"
+            if TITLE_FONT_PATH
+            else "ChineseFont"
+        )
+
+        # ==========================
+        # AI 欢迎卡片
+        # ==========================
+
+        hero = Surface(
+            orientation="vertical",
+
+            size_hint_y=None,
+
+            padding=[
+                dp(18),
+                dp(22),
+                dp(18),
+                dp(20)
+            ],
+
+            spacing=dp(10),
+
+            bg=(.925, .955, 1, 1),
+
+            radius=24
+        )
+
+        hero.bind(
+            minimum_height=hero.setter("height")
+        )
+
+        # AI 图标
+        icon_row = BoxLayout(
+            size_hint_y=None,
+            height=dp(68)
+        )
+
+        icon_row.add_widget(Widget())
+
+        icon = Surface(
+            size_hint=(None, None),
+
+            size=(dp(68), dp(68)),
+
+            radius=24,
+
+            bg=(.20, .43, .86, 1)
+        )
+
+        icon.add_widget(
+            Label(
+                text="AI",
+
+                font_name="ChineseFont",
+
+                font_size="25sp",
+
+                bold=True,
+
+                color=(1, 1, 1, 1)
+            )
+        )
+
+        icon_row.add_widget(icon)
+
+        icon_row.add_widget(Widget())
+
+        hero.add_widget(icon_row)
+
+        # 动态问候语
+        hour = datetime.now().hour
+
+        if 5 <= hour < 11:
+            greeting = "早上好"
+
+        elif 11 <= hour < 14:
+            greeting = "中午好"
+
+        elif 14 <= hour < 18:
+            greeting = "下午好"
+
+        else:
+            greeting = "晚上好"
+
+        greeting_label = AutoLabel(
+            text=f"{greeting}，今天想查什么？",
+
+            font_name=title_font,
+
+            font_size="21sp",
+
+            bold=True,
+
+            size_hint_y=None,
+
+            halign="center",
+
+            color=(.10, .22, .43, 1)
+        )
+
+        hero.add_widget(greeting_label)
+
+        hero.add_widget(
+            AutoLabel(
+                text="课程查询 · 课时统计 · 工资分析",
+
+                font_name="ChineseFont",
+
+                font_size="13sp",
+
+                size_hint_y=None,
+
+                halign="center",
+
+                color=(.33, .45, .64, 1)
+            )
+        )
+
+        hero.add_widget(
+            Widget(
+                size_hint_y=None,
+                height=dp(4)
+            )
+        )
+
+        hero.add_widget(
+            self.button(
+                "开始智能对话",
+                self.open_course_ai,
+                52,
+                "blue"
+            )
+        )
+
+        c.add_widget(hero)
+
+        # ==========================
+        # 常用功能
+        # ==========================
+
+        section = self.label(
+            "常用功能",
+            color=COLORS["text"],
+            font_size="17sp"
+        )
+
+        section.bold = True
+
+        c.add_widget(section)
+
+        grid = GridLayout(
+            cols=2,
+
+            spacing=dp(10),
+
+            size_hint_y=None,
+
+            row_default_height=dp(62),
+
+            row_force_default=True
+        )
+
+        grid.bind(
+            minimum_height=grid.setter("height")
+        )
+
+        shortcuts = [
+            ("课程日历", "calendar"),
+            ("工资统计", "salary"),
+            ("课程记录", "records"),
+            ("录入课程", "add")
+        ]
+
+        for caption, target in shortcuts:
+
+            grid.add_widget(
+                self.button(
+                    caption,
+                    lambda name=target:
+                    self.go(name),
+                    62,
+                    "soft"
+                )
+            )
+
+        c.add_widget(grid)
+
+        # ==========================
+        # 推荐问题
+        # ==========================
+
+        question_card = Surface(
+            orientation="vertical",
+
+            size_hint_y=None,
+
+            padding=dp(15),
+
+            spacing=dp(8),
+
+            bg=COLORS["surface"],
+
+            radius=20
+        )
+
+        question_card.bind(
+            minimum_height=question_card.setter(
+                "height"
+            )
+        )
+
+        question_title = self.label(
+            "你可以这样问",
+            color=COLORS["text"],
+            font_size="16sp"
+        )
+
+        question_title.bold = True
+
+        question_card.add_widget(
+            question_title
+        )
+
+        questions = [
+            "这个月的工资是多少？",
+            "本月一共加班了多少课时？",
+            "哪位学生的课程最多？",
+            "帮我分析本月各学科的收入。",
+            "上个月和这个月的工资差多少？"
+        ]
+
+        for index, question in enumerate(
+            questions,
+            1
+        ):
+
+            item = Surface(
+                orientation="vertical",
+
+                size_hint_y=None,
+
+                padding=[
+                    dp(10),
+                    dp(7),
+                    dp(10),
+                    dp(7)
+                ],
+
+                bg=(.965, .975, .995, 1),
+
+                radius=12
+            )
+
+            item.bind(
+                minimum_height=item.setter(
+                    "height"
+                )
+            )
+
+            item.add_widget(
+                self.label(
+                    f"{index:02d}    {question}",
+
+                    color=(
+                        .19, .32, .52, 1
+                    ),
+
+                    font_size="13sp"
+                )
+            )
+
+            question_card.add_widget(item)
+
+        c.add_widget(question_card)
+
+        # ==========================
+        # 数据隐私说明
+        # ==========================
+
+        privacy = Surface(
+            orientation="vertical",
+
+            size_hint_y=None,
+
+            padding=dp(13),
+
+            spacing=dp(5),
+
+            bg=(.90, .97, .94, 1),
+
+            radius=16
+        )
+
+        privacy.bind(
+            minimum_height=privacy.setter(
+                "height"
+            )
+        )
+
+        privacy.add_widget(
+            self.label(
+                "数据与隐私",
+                color=(.08, .45, .34, 1),
+                font_size="13sp"
+            )
+        )
+
+        privacy.add_widget(
+            self.label(
+                (
+                    "本机查询可离线使用。在线分析会发送问题、"
+                    "近期对话及相关统计摘要，可能包含工资金额"
+                    "和问题中填写的学生姓名。"
+                ),
+
+                color=(.24, .45, .39, 1),
+
+                font_size="12sp"
+            )
+        )
+
+        privacy.add_widget(
+            self.label(
+                "请在助手内配置模型，API Key 仅在本次运行期间保留。",
+
+                color=(.24, .45, .39, 1),
+
+                font_size="11sp"
+            )
+        )
+
+        c.add_widget(privacy)
+
+        return c
+
+
+    def refresh_ai_status(self):
+        """刷新 AI 页面上的 Provider 和接入状态。"""
+        if not hasattr(self, "ai_client"):
+            return
+
+        status = self.ai_client.get_status()
+
+        provider_names = {
+            "cloud": "云端模型",
+            "local": "本地模型",
+        }
+        provider_name = provider_names.get(
+            status["provider"],
+            status["provider"]
+        )
+
+        if hasattr(self, "ai_provider_label"):
+            self.ai_provider_label.text = (
+                "当前接口：{}".format(provider_name)
+            )
+
+        if hasattr(self, "ai_config_label"):
+            self.ai_config_label.text = (
+                "接入状态：{}".format(
+                    "已配置" if status["configured"] else "尚未接入"
+                )
+            )
+
+        if hasattr(self, "ai_status_label"):
+            self.ai_status_label.text = status["message"]
+
+    def switch_ai_provider(self, provider):
+        """切换 AI 接口类型，不启动或调用模型。"""
+        try:
+            self.ai_client.set_provider(provider)
+            self.refresh_ai_status()
+        except Exception as exc:
+            print("AI 接口切换失败：{}".format(exc))
 
     def home_content(self):
         c = self.column(dp(14))
@@ -1371,6 +1936,14 @@ class CourseApp(App):
             card.add_widget(info)
             stats.add_widget(card)
         c.add_widget(stats)
+
+        # CourseManagerAgent 智能助手入口
+        c.add_widget(self.button(
+            "AI 智能助手  ·  课程与工资分析",
+            self.open_course_ai,
+            54,
+            "blue"
+        ))
 
         section_row = BoxLayout(size_hint_y=None, height=dp(38), spacing=dp(8))
         section_row.add_widget(Label(
@@ -1912,117 +2485,576 @@ class CourseApp(App):
             self.preview.text = "课时预览：填写日期和时间后保存时校验。"
 
     def records_content(self):
-        c = self.column(dp(10))
-        c.padding = [dp(8), dp(10), dp(8), dp(14)]
-        search_card = Surface(
-            orientation="vertical", padding=dp(12), spacing=dp(8),
-            size_hint_y=None, height=dp(148), bg=COLORS["surface"], radius=16
+        """课程记录页面：固定搜索栏 + 独立滚动列表。"""
+
+        root = BoxLayout(
+            orientation="vertical",
+            spacing=dp(10),
+            padding=[
+                dp(3),
+                dp(4),
+                dp(3),
+                dp(4)
+            ]
         )
-        self.search = Field("关键词搜索", "", "学生姓名、学科、地点或年级")
-        search_card.add_widget(self.search)
-        search_card.add_widget(self.button("查询 / 刷新课程", self.refresh_records, 42, "blue"))
-        c.add_widget(search_card)
-        self.records_box = self.column(dp(9))
-        c.add_widget(self.records_box)
-        return c
+
+        # ==========================
+        # 搜索区域
+        # ==========================
+
+        search_card = Surface(
+            orientation="vertical",
+            size_hint_y=None,
+            padding=dp(12),
+            spacing=dp(8),
+            bg=COLORS["surface"],
+            radius=18
+        )
+
+        search_card.bind(
+            minimum_height=search_card.setter("height")
+        )
+
+        search_row = BoxLayout(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(46),
+            spacing=dp(8)
+        )
+
+        self.search = TextInput(
+            text="",
+            hint_text="搜索学生、学科、地点或年级",
+            font_name="ChineseFont",
+            font_size="14sp",
+            multiline=False,
+
+            padding=[
+                dp(12), dp(10),
+                dp(8), dp(8)
+            ],
+
+            background_normal="",
+            background_active="",
+
+            background_color=(
+                .95, .965, .99, 1
+            ),
+
+            foreground_color=COLORS["text"],
+
+            hint_text_color=(
+                .53, .60, .70, 1
+            ),
+
+            cursor_color=COLORS["primary"]
+        )
+
+        self.search.bind(
+            on_text_validate=lambda *_:
+            self.refresh_records()
+        )
+
+        search_row.add_widget(self.search)
+
+        search_btn = self.button(
+            "查询",
+            self.refresh_records,
+            46,
+            "blue"
+        )
+
+        search_btn.size_hint_x = None
+        search_btn.width = dp(72)
+
+        search_row.add_widget(search_btn)
+
+        search_card.add_widget(search_row)
+
+        # ==========================
+        # 统计信息
+        # ==========================
+
+        info_row = BoxLayout(
+            size_hint_y=None,
+            height=dp(34),
+            spacing=dp(8)
+        )
+
+        self.records_count_label = Label(
+            text="共 0 条课程记录",
+            font_name="ChineseFont",
+            font_size="13sp",
+            color=COLORS["text_secondary"],
+            halign="left",
+            valign="middle"
+        )
+
+        self.records_count_label.bind(
+            size=lambda w, *_:
+            setattr(w, "text_size", w.size)
+        )
+
+        info_row.add_widget(
+            self.records_count_label
+        )
+
+        reset_btn = self.button(
+            "重置",
+            self.reset_record_search,
+            34,
+            "soft"
+        )
+
+        reset_btn.size_hint_x = None
+        reset_btn.width = dp(72)
+
+        info_row.add_widget(reset_btn)
+
+        search_card.add_widget(info_row)
+
+        root.add_widget(search_card)
+
+        # ==========================
+        # 独立滚动区域
+        # ==========================
+
+        self.records_scroll = ScrollView(
+            size_hint=(1, 1),
+
+            do_scroll_x=False,
+            do_scroll_y=True,
+
+            scroll_distance=dp(8),
+            scroll_timeout=200,
+
+            effect_cls=ScrollEffect,
+
+            scroll_type=["content", "bars"],
+
+            bar_width=dp(5),
+            bar_margin=dp(2),
+
+            bar_color=(
+                .20, .48, .85, .85
+            ),
+
+            bar_inactive_color=(
+                .60, .72, .86, .30
+            )
+        )
+
+        self.records_box = BoxLayout(
+            orientation="vertical",
+            size_hint_y=None,
+
+            spacing=dp(12),
+
+            padding=[
+                dp(3),
+                dp(4),
+                dp(8),
+                dp(20)
+            ]
+        )
+
+        self.records_box.bind(
+            minimum_height=self.records_box.setter(
+                "height"
+            )
+        )
+
+        self.records_scroll.add_widget(
+            self.records_box
+        )
+
+        root.add_widget(
+            self.records_scroll
+        )
+
+        self._record_rows = []
+        self._record_loaded = 0
+        self._record_batch_size = 20
+        self._record_more_button = None
+
+        return root
+
+
+    def reset_record_search(self):
+        """清空搜索条件。"""
+
+        self.search.text = ""
+
+        self.refresh_records()
+
 
     def refresh_records(self):
+        """查询记录，每次先显示20条。"""
+
         if not hasattr(self, "records_box"):
             return
 
-        self.records_box.clear_widgets()
+        try:
+            keyword = self.search.text.strip()
 
-        rows = self.db.get_records(
-            self.search.text if hasattr(self, "search") else ""
-        )
+            rows = list(
+                self.db.get_records(keyword)
+            )
 
-        if not rows:
-            self.records_box.add_widget(
-                self.label("暂无课程记录", 50)
+        except Exception as exc:
+            self.notice(
+                "课程查询失败",
+                str(exc)
             )
             return
 
-        for r in rows:
-            card = Surface(
+        self.search.focus = False
+
+        self.records_box.clear_widgets()
+
+        self._record_rows = rows
+        self._record_loaded = 0
+        self._record_more_button = None
+
+        self.records_count_label.text = (
+            f"共 {len(rows)} 条课程记录"
+        )
+
+        if not rows:
+
+            empty_card = Surface(
                 orientation="vertical",
-                padding=dp(12),
-                spacing=dp(7),
                 size_hint_y=None,
-                height=dp(218),
+                height=dp(180),
+                padding=dp(18),
+                spacing=dp(8),
                 bg=COLORS["surface"],
-                radius=17
+                radius=18
             )
 
-            # 日期与时间
-            card.add_widget(AutoLabel(
-                text=f"{r['日期']}   {r['开始时间']} - {r['结束时间']}",
+            empty_card.add_widget(Label(
+                text="暂无课程记录",
                 font_name="ChineseFont",
-                font_size="15sp",
+                font_size="18sp",
                 bold=True,
-                size_hint_y=None,
-                height=dp(28),
-                halign="left",
-                color=(.15, .35, .65, 1)
+                color=COLORS["text"]
             ))
 
-            # 学生及课程
-            card.add_widget(AutoLabel(
+            empty_card.add_widget(Label(
                 text=(
-                    f"学生：{r['学生姓名']}\n"
-                    f"类型：{r.get('课程类型') or ('一对一' if int(r.get('学生人数', 1) or 1) == 1 else '班课')} · {r['学生人数']}人\n"
-                    f"课程：{r['学科']} · {r['年级']} · {r['地点']}\n"
-                    f"老师：{r.get('任课老师', '') or '未填写'}"
+                    "请尝试其他关键词"
+                    if keyword else
+                    "录入课程后，记录将在这里显示"
                 ),
                 font_name="ChineseFont",
                 font_size="13sp",
-                halign="left",
-                valign="middle",
-                size_hint_y=None,
-                height=dp(82),
-                color=(.20, .25, .33, 1)
+                color=COLORS["text_secondary"]
             ))
 
-            # 课时信息
-            card.add_widget(AutoLabel(
-                text=(
-                    f"正常课时：{r['正常课时']}   "
-                    f"三倍课时：{r['三倍课时']}   "
-                    f"总课时：{r['总课时']}"
-                ),
-                font_name="ChineseFont",
-                font_size="12sp",
-                size_hint_y=None,
-                height=dp(22),
-                halign="left",
-                color=(.35, .42, .52, 1)
-            ))
-
-            actions = BoxLayout(
-                size_hint_y=None,
-                height=dp(38),
-                spacing=dp(8)
+            self.records_box.add_widget(
+                empty_card
             )
 
-            actions.add_widget(
-                self.button(
-                    "编辑课程",
-                    lambda row=r: self.load_record(row),
-                    36,
-                    "soft"
+        else:
+            self.load_more_records()
+
+        # 重新查询后回到列表顶部
+        Clock.schedule_once(
+            lambda dt: setattr(
+                self.records_scroll,
+                "scroll_y",
+                1
+            ),
+            0
+        )
+
+
+    def load_more_records(self):
+        """分批创建课程卡片，降低首次打开页面的压力。"""
+
+        old_height = self.records_box.height
+
+        old_scroll_range = max(
+            0,
+            old_height - self.records_scroll.height
+        )
+
+        old_offset = (
+            1 - self.records_scroll.scroll_y
+        ) * old_scroll_range
+
+        keep_position = self._record_loaded > 0
+
+        if self._record_more_button is not None:
+
+            if self._record_more_button.parent:
+                self.records_box.remove_widget(
+                    self._record_more_button
                 )
-            )
 
-            actions.add_widget(
-                self.button(
-                    "删除",
-                    lambda rid=r["id"]: self.delete_record(rid),
-                    36,
-                    "red"
-                )
-            )
+            self._record_more_button = None
 
-            card.add_widget(actions)
+        start = self._record_loaded
+
+        end = min(
+            start + self._record_batch_size,
+            len(self._record_rows)
+        )
+
+        for row in self._record_rows[start:end]:
+
+            card = self.create_record_card(row)
+
             self.records_box.add_widget(card)
+
+        self._record_loaded = end
+
+        remaining = len(
+            self._record_rows
+        ) - end
+
+        if remaining > 0:
+
+            self._record_more_button = self.button(
+                f"加载更多 · 剩余 {remaining} 条",
+                self.load_more_records,
+                46,
+                "soft"
+            )
+
+            self.records_box.add_widget(
+                self._record_more_button
+            )
+
+        else:
+
+            self.records_box.add_widget(
+                Label(
+                    text="已经到底了",
+                    font_name="ChineseFont",
+                    font_size="12sp",
+                    color=COLORS["text_secondary"],
+                    size_hint_y=None,
+                    height=dp(38)
+                )
+            )
+
+        if keep_position:
+
+            def restore_position(_dt):
+
+                new_range = max(
+                    0,
+                    self.records_box.height
+                    - self.records_scroll.height
+                )
+
+                if new_range > 0:
+
+                    self.records_scroll.scroll_y = max(
+                        0,
+                        min(
+                            1,
+                            1 - old_offset / new_range
+                        )
+                    )
+
+            Clock.schedule_once(
+                restore_position,
+                0.1
+            )
+
+
+    def create_record_card(self, r):
+        """创建自动适应内容高度的课程卡片。"""
+
+        card = Surface(
+            orientation="vertical",
+
+            size_hint_y=None,
+
+            padding=[
+                dp(15),
+                dp(13),
+                dp(15),
+                dp(13)
+            ],
+
+            spacing=dp(6),
+
+            bg=COLORS["surface"],
+
+            radius=18
+        )
+
+        # 卡片高度由内容决定
+        card.bind(
+            minimum_height=card.setter("height")
+        )
+
+        # ==========================
+        # 日期与时间
+        # ==========================
+
+        date_label = self.label(
+            (
+                f"{r['日期']}    "
+                f"{r['开始时间']} - "
+                f"{r['结束时间']}"
+            ),
+            color=COLORS["primary"],
+            font_size="14sp"
+        )
+
+        date_label.bold = True
+
+        card.add_widget(date_label)
+
+        # ==========================
+        # 学生姓名
+        # ==========================
+
+        student_label = self.label(
+            str(r.get("学生姓名") or "未填写学生"),
+            color=COLORS["text"],
+            font_size="18sp"
+        )
+
+        student_label.bold = True
+
+        card.add_widget(student_label)
+
+        # ==========================
+        # 课程基本信息
+        # ==========================
+
+        try:
+            count = int(
+                r.get("学生人数", 1) or 1
+            )
+        except (TypeError, ValueError):
+            count = 1
+
+        course_type = (
+            r.get("课程类型")
+            or (
+                "一对一"
+                if count == 1
+                else "班课"
+            )
+        )
+
+        card.add_widget(
+            self.label(
+                (
+                    f"{r.get('学科', '')}  ·  "
+                    f"{r.get('年级', '')}  ·  "
+                    f"{course_type}  ·  "
+                    f"{count}人"
+                ),
+                color=COLORS["text_secondary"],
+                font_size="13sp"
+            )
+        )
+
+        card.add_widget(
+            self.label(
+                (
+                    f"地点：{r.get('地点') or '未填写'}\n"
+                    f"老师：{r.get('任课老师') or '未填写'}"
+                ),
+                color=COLORS["text_secondary"],
+                font_size="13sp"
+            )
+        )
+
+        # ==========================
+        # 课时统计区域
+        # ==========================
+
+        hours_card = Surface(
+            orientation="vertical",
+            size_hint_y=None,
+
+            padding=[
+                dp(10),
+                dp(7),
+                dp(10),
+                dp(7)
+            ],
+
+            spacing=dp(3),
+
+            bg=(.93, .96, 1, 1),
+
+            radius=12
+        )
+
+        hours_card.bind(
+            minimum_height=hours_card.setter(
+                "height"
+            )
+        )
+
+        hours_card.add_widget(
+            self.label(
+                (
+                    f"正常课时  {r.get('正常课时', 0)}"
+                    f"     三倍课时  {r.get('三倍课时', 0)}"
+                ),
+                color=COLORS["primary_dark"],
+                font_size="13sp"
+            )
+        )
+
+        total_label = self.label(
+            f"总课时  {r.get('总课时', 0)}",
+            color=COLORS["primary"],
+            font_size="15sp"
+        )
+
+        total_label.bold = True
+
+        hours_card.add_widget(total_label)
+
+        card.add_widget(hours_card)
+
+        # ==========================
+        # 编辑和删除
+        # ==========================
+
+        actions = BoxLayout(
+            orientation="horizontal",
+            size_hint_y=None,
+            height=dp(42),
+            spacing=dp(10)
+        )
+
+        actions.add_widget(
+            self.button(
+                "编辑课程",
+                lambda row=r:
+                self.load_record(row),
+                42,
+                "soft"
+            )
+        )
+
+        delete_btn = self.button(
+            "删除",
+            lambda rid=r["id"]:
+            self.delete_record(rid),
+            42,
+            "red"
+        )
+
+        delete_btn.size_hint_x = .48
+
+        actions.add_widget(delete_btn)
+
+        card.add_widget(actions)
+
+        return card
 
     def delete_record(self, rid):
         box = BoxLayout(
