@@ -2,6 +2,9 @@
 # -*- coding: utf-8 -*-
 
 import json
+import os
+import tempfile
+from pathlib import Path
 import ssl
 import http.client
 
@@ -359,31 +362,78 @@ def format_result(name, arguments, result):
     return "\n".join(lines)
 
 
+DEFAULT_URL = "https://gpt-api.cc/v1"
+MODELS = (
+    "claude-opus-4-5", "claude-opus-4-5-20251101", "deepseek-v3", "gemini-4-carbon",
+    "gpt-4o", "gpt-5-codex-high", "gpt-5-codex-low", "gpt-5-codex-medium",
+    "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra",
+)
+
+
+def normalize_base(url):
+    url = url.strip()
+    parsed = urlsplit(url)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+            or parsed.password is not None or parsed.port == 0 or parsed.query or parsed.fragment
+            or any(c.isspace() for c in url)):
+        raise ValueError("请填写有效的 HTTPS 接口地址。")
+    path = parsed.path.rstrip("/").removesuffix("/chat/completions").rstrip("/")
+    while path.endswith("/v1/v1"):
+        path = path[:-3]
+    return parsed._replace(path=path).geturl()
+
+
+def completion_url(url):
+    return normalize_base(url) + "/chat/completions"
+
+
+class ModelSettings:
+    """独立于课程备份的应用私有配置。"""
+    def __init__(self, path):
+        self.path = Path(path)
+        self.config = (DEFAULT_URL, MODELS[0], "")
+        self.models = list(MODELS)
+        if self.path.exists():
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("AI 配置格式错误")
+            model = data.get("model") or MODELS[0]
+            self.config = (normalize_base(data.get("base_url") or DEFAULT_URL),
+                           model.strip(), data.get("api_key", "").strip())
+            for name in [*data.get("custom_models", []), model]:
+                if isinstance(name, str) and name.strip() and name.strip() not in self.models:
+                    self.models.append(name.strip())
+
+    def save(self, url, model, key):
+        url, model, key = normalize_base(url), model.strip(), key.strip()
+        if not model:
+            raise ValueError("请输入模型名称")
+        models = self.models if model in self.models else [*self.models, model]
+        data = dict(base_url=url, model=model, api_key=key, custom_models=models[len(MODELS):])
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.NamedTemporaryFile(dir=self.path.parent, mode="w", encoding="utf-8",
+                                         delete=False) as f:
+            try:
+                json.dump(data, f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+                os.replace(f.name, self.path)
+            finally:
+                Path(f.name).unlink(missing_ok=True)
+        self.models = models
+        self.config = (url, model, key)
+
+
 def request_model(config, messages):
-
     import certifi
-
     base_url, model, api_key = config
-
-    parsed = urlsplit(base_url)
-
-    if (
-        parsed.scheme != "https"
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise AssistantError("请填写有效的 HTTPS 接口地址。")
-
+    try:
+        parsed = urlsplit(completion_url(base_url))
+    except ValueError as exc:
+        raise AssistantError("请填写有效的 HTTPS 接口地址。") from exc
     if not model or not api_key:
-        raise AssistantError("请先配置模型和 API Key。")
-
-    path = (
-        parsed.path.rstrip("/")
-        + "/chat/completions"
-    )
+        raise AssistantError("请先配置 API Key。")
+    path = parsed.path
 
     body = json.dumps(
         {

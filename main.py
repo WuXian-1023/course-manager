@@ -26,8 +26,18 @@ from kivy.uix.popup import Popup
 from kivy.uix.screenmanager import ScreenManager, Screen
 from kivy.utils import platform
 
+from calendar_view import CalendarView
 from updater import APP_VERSION, check_github_release, is_newer_version
 from ai import AIClient
+from ui_graphics import (
+    CalendarDay,
+    HeroBanner,
+    VectorIconBadge, button_symbol,
+    FloatingNavBar,
+    BottomNavTab,
+    SalaryBreakdownBar,
+    get_subject_color,
+)
 
 # 中文字体：优先使用项目内字体，保证 WSL 与 Android 打包后显示一致。
 BASE_DIR = Path(__file__).resolve().parent
@@ -47,9 +57,9 @@ else:
     print("警告：未找到 fonts/NotoSansCJK-Regular.ttc，中文可能显示为方框。")
 
 from database import Database, COLUMNS
-from restore_validation import validate_restore_records
+from restore_validation import restore_preview, restore_backup
 from calculations import (
-    calculate_one_record, salary_for_month, parse_date,
+    calculate_one_record, salary_for_month, parse_date, parse_time, number_or_none,
     load_holidays, save_holidays, set_holidays, DEFAULT_HOLIDAYS
 )
 
@@ -74,6 +84,71 @@ COLORS = {
     "danger": (0.80, 0.27, 0.30, 1),
     "warning": (0.90, 0.61, 0.16, 1),
 }
+
+
+def course_hours(row):
+    """历史记录缺少总课时时使用原有计算器。"""
+    try:
+        value = number_or_none(row.get("总课时"))
+        return value if value is not None else calculate_one_record(row)["总课时"]
+    except (ValueError, TypeError):
+        return None
+
+
+def course_start(row):
+    try:
+        return parse_time(row.get("开始时间"))
+    except ValueError:
+        return time.min
+
+
+def sorted_courses(rows, field="日期", descending=True):
+    """先排日期，稳定排序让同名、同课时记录保持最近在前。"""
+    def timestamp(row):
+        try:
+            return parse_date(row.get("日期")), course_start(row)
+        except ValueError:
+            return date.min, time.min
+
+    ordered = sorted(rows, key=timestamp, reverse=descending if field == "日期" else True)
+    if field == "学生":
+        ordered.sort(key=lambda r: (str(r.get("学生姓名") or "").strip().casefold()),
+                     reverse=descending)
+    elif field == "课时":
+        def hours_key(row):
+            hours = course_hours(row)
+            return hours is None, (hours or 0) * (-1 if descending else 1)
+        ordered.sort(key=hours_key)
+    return ordered
+
+
+def month_cells(year, month):
+    weeks = calendar.Calendar(firstweekday=0).monthdayscalendar(year, month)
+    if len(weeks) == 4:
+        weeks.append([0] * 7)
+    return [day for week in weeks for day in week]
+
+
+def shift_month(day, delta):
+    year, offset = divmod(day.year * 12 + day.month - 1 + delta, 12)
+    month = offset + 1
+    return date(year, month, min(day.day, calendar.monthrange(year, month)[1]))
+
+
+def group_courses(rows):
+    days = {}
+    for row in rows:
+        if row.get("deleted_at") is None:
+            days.setdefault(parse_date(row["日期"]), []).append(row)
+    for lessons in days.values():
+        lessons.sort(key=course_start)
+    return days
+
+
+def hours_adjusted(row):
+    fields = ("正常课时", "三倍课时", "总课时")
+    auto = calculate_one_record({**row, **dict.fromkeys(fields)})
+    return any(row[key] != auto[key] for key in fields)
 
 
 def app_data_dir():
@@ -532,6 +607,8 @@ class CourseApp(App):
         ]:
             screen = Screen(name=name)
             screen.add_widget(self.page_shell(title, name))
+            if name == "calendar":
+                screen.bind(on_pre_leave=self.calendar_view.stop)
             self.sm.add_widget(screen)
 
         self.sm.current = "splash"
@@ -549,7 +626,36 @@ class CourseApp(App):
             5
         )
 
+        from calendar_reminders import Reminders
+        self.reminders = Reminders(self)
+        Clock.schedule_once(self.reminders.refresh, 1)
+        self.reminder_timer = Clock.schedule_interval(self.reminders.tick, 20)
+        Clock.schedule_once(self.notification_day, 5.5)
         return self.sm
+
+    def notification_day(self, *_):
+        if platform == "android" and self.reminders.native:
+            intent = self.reminders.activity.getIntent()
+            stamp = intent.getStringExtra("calendar_day")
+            if stamp:
+                intent.removeExtra("calendar_day")
+                try:
+                    self.calendar_day = date.fromisoformat(stamp)
+                except ValueError:
+                    return
+                self.go("calendar")
+
+    def on_pause(self):
+        return True
+
+    def on_resume(self):
+        self.reminders.refresh()
+        self.notification_day()
+
+    def on_stop(self):
+        if hasattr(self, "reminder_timer"):
+            self.reminder_timer.cancel()
+            self.calendar_view.stop()
 
     def _startup_maintenance(self, *_):
         """启动后检查数据库并创建快照；失败不影响离线使用。"""
@@ -606,7 +712,7 @@ class CourseApp(App):
             spacing=dp(8)
         )
         prev_btn = Button(
-            text="‹", font_size="25sp",
+            text="", font_name="ChineseFont", font_size="25sp",
             size_hint_x=None, width=dp(48),
             background_normal="",
             background_color=COLORS["primary_light"],
@@ -618,12 +724,14 @@ class CourseApp(App):
             color=COLORS["text"]
         )
         next_btn = Button(
-            text="›", font_size="25sp",
+            text="", font_name="ChineseFont", font_size="25sp",
             size_hint_x=None, width=dp(48),
             background_normal="",
             background_color=COLORS["primary_light"],
             color=COLORS["primary_dark"]
         )
+        button_symbol(prev_btn, "previous")
+        button_symbol(next_btn, "next")
         header.add_widget(prev_btn)
         header.add_widget(month_title)
         header.add_widget(next_btn)
@@ -775,42 +883,28 @@ class CourseApp(App):
         return root
 
     def bottom_nav(self, current_name=None):
-        """统一的五项底部导航；当前页面使用浅蓝高亮。"""
-        nav = BoxLayout(
-            size_hint_y=None, height=dp(66), spacing=dp(5),
-            padding=[dp(7), dp(7), dp(7), dp(7)]
-        )
-        with nav.canvas.before:
-            Color(1, 1, 1, 1)
-            bg = RoundedRectangle(pos=nav.pos, size=nav.size, radius=[dp(18)])
-            Color(*COLORS["border"])
-            border = Line(rounded_rectangle=(nav.x, nav.y, nav.width, nav.height, dp(18)), width=0.8)
-        def sync(*_):
-            bg.pos, bg.size = nav.pos, nav.size
-            border.rounded_rectangle = (nav.x, nav.y, nav.width, nav.height, dp(18))
-        nav.bind(pos=sync, size=sync)
-
+        """统一的悬浮式底部导航；当前页面使用柔和胶囊高亮。"""
+        nav = FloatingNavBar()
         items = [
-            ("⌂", "首页", "home"),
-            ("＋", "录入", "add"),
-            ("▤", "记录", "records"),
-            ("▦", "日历", "calendar"),
-            ("￥", "工资", "salary"),
-            ("✦", "AI", "ai"),
+            ("home", "首页", "home"),
+            ("add", "录入", "add"),
+            ("list", "记录", "records"),
+            ("calendar", "日历", "calendar"),
+            ("salary", "工资", "salary"),
+            ("ai", "AI", "ai"),
         ]
-        for symbol, title, target in items:
-            active = target == current_name
-            btn = Button(
-                text=f"{symbol}\n{title}", font_name="ChineseFont", font_size="12sp",
-                bold=active, halign="center", valign="middle",
-                background_normal="", background_down="",
-                background_color=COLORS["primary_light"] if active else (1, 1, 1, 1),
-                color=COLORS["primary"] if active else COLORS["text_secondary"],
-                padding=(dp(2), dp(2))
+        for icon_type, title, target in items:
+            tab = BottomNavTab(
+                title=title,
+                icon_type=icon_type,
+                active=target == current_name,
+                font_name="ChineseFont"
             )
-            btn.bind(size=lambda w, *_: setattr(w, "text_size", w.size))
-            btn.bind(on_release=lambda *_ , target=target: self.go(target))
-            nav.add_widget(btn)
+            tab.bind(
+                on_release=lambda *_,
+                target=target: self.go(target)
+            )
+            nav.add_widget(tab)
         return nav
 
     def open_date_picker(self, field):
@@ -848,19 +942,21 @@ class CourseApp(App):
         )
 
         prev_btn = Button(
-            text="‹",
+            text="", font_name="ChineseFont",
             font_size="24sp",
             size_hint_x=None,
             width=dp(48)
         )
 
         next_btn = Button(
-            text="›",
+            text="", font_name="ChineseFont",
             font_size="24sp",
             size_hint_x=None,
             width=dp(48)
         )
 
+        button_symbol(prev_btn, "previous")
+        button_symbol(next_btn, "next")
         header.add_widget(prev_btn)
         header.add_widget(title)
         header.add_widget(next_btn)
@@ -994,14 +1090,20 @@ class CourseApp(App):
             padding=[dp(10), dp(5), dp(10), dp(5)], spacing=dp(6),
             bg=COLORS["surface"], radius=16
         )
-        side_width = dp(92)
+        if name == "calendar":
+            root.padding = [dp(16), dp(4), dp(16), dp(8)]
+            root.add_widget(self.calendar_content())
+            root.add_widget(self.bottom_nav(name))
+            return root
+        side_width = dp(78)
         if name != "home":
             back = Button(
-                text="‹  首页", font_name="ChineseFont", font_size="13sp",
+                text="首页", font_name="ChineseFont", font_size="13sp",
                 size_hint=(None, 1), width=side_width,
                 background_normal="", background_down="",
                 background_color=COLORS["primary_light"], color=COLORS["primary_dark"]
             )
+            button_symbol(back, "back")
             back.bind(on_release=lambda *_: self.go("home"))
             header.add_widget(back)
         else:
@@ -1113,12 +1215,40 @@ class CourseApp(App):
             padding=(dp(12), dp(5))
         )
         with btn.canvas.before:
-            color = Color(*bg)
-            rect = RoundedRectangle(pos=btn.pos, size=btn.size, radius=[dp(12)])
+            Color(0.10, 0.18, 0.30, 0.10)
+            shadow = RoundedRectangle(radius=[dp(14)])
+            fill_color = Color(*bg)
+            rect = RoundedRectangle(radius=[dp(14)])
+            edge_color = (
+                Color(1, 1, 1, 0.24)
+                if tone in ("blue", "green", "red")
+                else Color(0.35, 0.50, 0.70, 0.15)
+            )
+            border = Line(width=dp(0.8))
         def sync(*_):
+            x, y = btn.pos
+            width, height = btn.size
+            shadow.pos = (x, y - dp(2))
+            shadow.size = (width, height)
             rect.pos, rect.size = btn.pos, btn.size
+            border.rounded_rectangle = (x, y, width, height, dp(14))
+            shade = 0.94 if btn.state == "down" else 1.0
+            fill_color.rgba = (
+                bg[0] * shade,
+                bg[1] * shade,
+                bg[2] * shade,
+                bg[3]
+            )
         btn.bind(pos=sync, size=sync)
+        btn.bind(state=sync)
         btn.bind(on_release=lambda *_: callback())
+        for keyword, icon in (("编辑","edit"), ("删除","delete"), ("导出","export"),
+                              ("百度网盘","cloud"), ("设置","settings"), ("刷新","refresh"),
+                              ("检查软件更新","refresh"), ("AI 助手","ai"), ("返回","back"),
+                              ("筛选","filter")):
+            if keyword in text:
+                button_symbol(btn, icon)
+                break
         return btn
 
     def label(
@@ -1170,6 +1300,9 @@ class CourseApp(App):
         elif name == "calendar":
 
             self.refresh_calendar()
+
+        elif name == "salary":
+            self.refresh_salary()
 
         elif name == "templates":
 
@@ -1485,28 +1618,12 @@ class CourseApp(App):
 
         icon_row.add_widget(Widget())
 
-        icon = Surface(
+        icon = VectorIconBadge(
+            icon_type="ai",
+            accent=(1, 1, 1, 1),
+            bg=(.20, .43, .86, 1),
             size_hint=(None, None),
-
             size=(dp(68), dp(68)),
-
-            radius=24,
-
-            bg=(.20, .43, .86, 1)
-        )
-
-        icon.add_widget(
-            Label(
-                text="AI",
-
-                font_name="ChineseFont",
-
-                font_size="25sp",
-
-                bold=True,
-
-                color=(1, 1, 1, 1)
-            )
         )
 
         icon_row.add_widget(icon)
@@ -1828,13 +1945,13 @@ class CourseApp(App):
         title_font = "TitleFont" if TITLE_FONT_PATH else "ChineseFont"
 
         # 顶部欢迎横幅：标题居中，层级更清楚。
-        hero = Surface(
+        hero = HeroBanner(
             orientation="vertical",
             padding=[dp(18), dp(17), dp(18), dp(14)],
             spacing=dp(5),
             size_hint_y=None,
             height=dp(166),
-            bg=(.12, .23, .43, 1),
+            bg=(.12, .25, .48, 1),
             radius=22
         )
         hero.add_widget(Label(
@@ -1884,60 +2001,30 @@ class CourseApp(App):
         except Exception:
             total = month_count = 0
 
-        # 统计卡片使用不同的柔和强调色，避免大面积单调白色。
+        c.add_widget(self.section_title("课程概览"))
+
         stats = BoxLayout(size_hint_y=None, height=dp(92), spacing=dp(12))
         stat_items = [
-            (str(total), "累计课程", (.22, .48, .86, 1), (.91, .95, 1, 1), "ALL"),
-            (str(month_count), "本月课程", (.08, .62, .55, 1), (.89, .97, .94, 1), "MON"),
+            (
+                str(total), "累计课程", (.22, .48, .86, 1),
+                (.91, .95, 1, 1), "stats_all"
+            ),
+            (
+                str(month_count), "本月课程", (.08, .62, .55, 1),
+                (.89, .97, .94, 1), "stats_month"
+            ),
         ]
-        for value, caption, accent, tint, symbol in stat_items:
-            card = Surface(
-                orientation="horizontal",
-                padding=[dp(14), dp(9), dp(12), dp(9)],
-                spacing=dp(10),
-                bg=tint,
-                radius=17
-            )
-            icon_box = Surface(
-                orientation="vertical",
-                size_hint=(None, 1),
-                width=dp(48),
-                padding=dp(5),
-                bg=(1, 1, 1, .72),
-                radius=13
-            )
-            icon_box.add_widget(Label(
-                text=symbol,
-                font_name="ChineseFont",
-                font_size="11sp",
-                bold=True,
-                color=accent
-            ))
-            card.add_widget(icon_box)
-            info = BoxLayout(orientation="vertical", spacing=dp(1))
-            value_label = AutoLabel(
-                text=value,
-                font_name=title_font,
-                font_size="24sp",
-                bold=True,
-                color=accent
+        for value, caption, accent, tint, icon_type in stat_items:
+            card, value_label = self._home_stat_card(
+                value, caption, accent, tint, icon_type, title_font
             )
             if caption == "累计课程":
                 self.home_total_label = value_label
-            elif caption == "本月课程":
+            else:
                 self.home_month_label = value_label
-            info.add_widget(value_label)
-            info.add_widget(AutoLabel(
-                text=caption,
-                font_name="ChineseFont",
-                font_size="12sp",
-                color=(.35, .42, .53, 1)
-            ))
-            card.add_widget(info)
             stats.add_widget(card)
         c.add_widget(stats)
 
-        # CourseManagerAgent 智能助手入口
         c.add_widget(self.button(
             "AI 智能助手  ·  课程与工资分析",
             self.open_course_ai,
@@ -1945,17 +2032,7 @@ class CourseApp(App):
             "blue"
         ))
 
-        section_row = BoxLayout(size_hint_y=None, height=dp(38), spacing=dp(8))
-        section_row.add_widget(Label(
-            text="常用功能",
-            font_name=title_font,
-            font_size="17sp",
-            bold=True,
-            color=(.15, .22, .34, 1),
-            halign="center",
-            valign="middle"
-        ))
-        c.add_widget(section_row)
+        c.add_widget(self.section_title("常用功能"))
 
         grid = GridLayout(
             cols=2,
@@ -1967,67 +2044,15 @@ class CourseApp(App):
         grid.bind(minimum_height=grid.setter("height"))
 
         actions = [
-            ("ADD", "录入课程", "add", (.20, .48, .88, 1), (.91, .95, 1, 1)),
-            ("LIST", "课程记录", "records", (.10, .62, .56, 1), (.89, .97, .94, 1)),
-            ("CAL", "日历与课表", "calendar", (.58, .40, .86, 1), (.95, .92, .99, 1)),
-            ("TPL", "课程模板", "templates", (.92, .57, .20, 1), (1, .95, .88, 1)),
-            ("PAY", "工资统计", "salary", (.88, .38, .48, 1), (1, .92, .93, 1)),
-            ("OUT", "导出与备份", "export", (.22, .60, .78, 1), (.89, .96, .99, 1)),
+            ("add", "录入课程", "add", (.20, .48, .88, 1), (.91, .95, 1, 1)),
+            ("list", "课程记录", "records", (.10, .62, .56, 1), (.89, .97, .94, 1)),
+            ("calendar", "日历与课表", "calendar", (.58, .40, .86, 1), (.95, .92, .99, 1)),
+            ("template", "课程模板", "templates", (.92, .57, .20, 1), (1, .95, .88, 1)),
+            ("salary", "工资统计", "salary", (.88, .38, .48, 1), (1, .92, .93, 1)),
+            ("cloud", "导出与备份", "export", (.22, .60, .78, 1), (.89, .96, .99, 1)),
         ]
-
-        for icon, title, target, accent, tint in actions:
-            card = Surface(
-                orientation="horizontal",
-                padding=[dp(13), dp(10), dp(10), dp(10)],
-                spacing=dp(11),
-                size_hint_y=None,
-                height=dp(94),
-                bg=tint,
-                radius=17
-            )
-            icon_box = Surface(
-                orientation="vertical",
-                size_hint=(None, 1),
-                width=dp(54),
-                padding=dp(4),
-                bg=(1, 1, 1, .82),
-                radius=15
-            )
-            icon_box.add_widget(Label(
-                text=icon,
-                font_name="ChineseFont",
-                font_size="14sp",
-                bold=True,
-                color=accent
-            ))
-            card.add_widget(icon_box)
-
-            text_box = BoxLayout(orientation="vertical", spacing=dp(2))
-            text_box.add_widget(Widget(size_hint_y=1))
-            text_box.add_widget(AutoLabel(
-                text=title,
-                font_name=title_font,
-                font_size="14sp",
-                bold=True,
-                color=(.15, .22, .34, 1),
-                halign="left"
-            ))
-            text_box.add_widget(AutoLabel(
-                text="点击进入  >",
-                font_name="ChineseFont",
-                font_size="10sp",
-                color=accent,
-                halign="left"
-            ))
-            text_box.add_widget(Widget(size_hint_y=1))
-            card.add_widget(text_box)
-
-            card.bind(
-                on_touch_up=lambda widget, touch, target=target:
-                self.go(target) if widget.collide_point(*touch.pos) else None
-            )
-            grid.add_widget(card)
-
+        for action in actions:
+            grid.add_widget(self._home_action_card(*action, title_font=title_font))
         c.add_widget(grid)
 
         note = Surface(
@@ -2039,16 +2064,13 @@ class CourseApp(App):
             bg=(.91, .95, 1, 1),
             radius=16
         )
-        note_icon = Label(
-            text="TIME",
-            font_name="ChineseFont",
-            font_size="11sp",
-            bold=True,
-            color=(.25, .48, .77, 1),
+        note.add_widget(VectorIconBadge(
+            icon_type="clock",
+            accent=(.25, .48, .77, 1),
+            bg=(1, 1, 1, .72),
             size_hint_x=None,
-            width=dp(34)
-        )
-        note.add_widget(note_icon)
+            size=(dp(42), dp(42))
+        ))
         note_text = BoxLayout(orientation="vertical", spacing=dp(3))
         note_text.add_widget(AutoLabel(
             text="课时规则",
@@ -2068,6 +2090,85 @@ class CourseApp(App):
         note.add_widget(note_text)
         c.add_widget(note)
         return c
+
+    def _home_stat_card(self, value, caption, accent, tint, icon_type, title_font):
+        """构建首页统计卡片，统一图标、数字和说明的布局。"""
+        card = Surface(
+            orientation="horizontal",
+            padding=[dp(14), dp(9), dp(12), dp(9)],
+            spacing=dp(10),
+            bg=tint,
+            radius=17
+        )
+        card.add_widget(VectorIconBadge(
+            icon_type=icon_type,
+            accent=accent,
+            bg=(1, 1, 1, .72),
+            size_hint=(None, 1),
+            width=dp(48)
+        ))
+
+        info = BoxLayout(orientation="vertical", spacing=dp(1))
+        value_label = AutoLabel(
+            text=value,
+            font_name=title_font,
+            font_size="24sp",
+            bold=True,
+            color=accent
+        )
+        info.add_widget(value_label)
+        info.add_widget(AutoLabel(
+            text=caption,
+            font_name="ChineseFont",
+            font_size="12sp",
+            color=(.35, .42, .53, 1)
+        ))
+        card.add_widget(info)
+        return card, value_label
+
+    def _home_action_card(self, icon_type, title, target, accent, tint, title_font):
+        """构建首页功能入口卡片；点击仍通过统一 go 路由处理。"""
+        card = Surface(
+            orientation="horizontal",
+            padding=[dp(13), dp(10), dp(10), dp(10)],
+            spacing=dp(11),
+            size_hint_y=None,
+            height=dp(94),
+            bg=tint,
+            radius=17
+        )
+        card.add_widget(VectorIconBadge(
+            icon_type=icon_type,
+            accent=accent,
+            bg=(1, 1, 1, .82),
+            size_hint=(None, 1),
+            width=dp(54)
+        ))
+
+        text_box = BoxLayout(orientation="vertical", spacing=dp(2))
+        text_box.add_widget(Widget(size_hint_y=1))
+        text_box.add_widget(AutoLabel(
+            text=title,
+            font_name=title_font,
+            font_size="14sp",
+            bold=True,
+            color=(.15, .22, .34, 1),
+            halign="left"
+        ))
+        text_box.add_widget(AutoLabel(
+            text="点击进入  >",
+            font_name="ChineseFont",
+            font_size="10sp",
+            color=accent,
+            halign="left"
+        ))
+        text_box.add_widget(Widget(size_hint_y=1))
+        card.add_widget(text_box)
+        card.bind(
+            on_touch_up=lambda widget, touch:
+            self.go(target) if widget.collide_point(*touch.pos) else None
+        )
+        return card
 
     def section_title(self, text):
         """左对齐分组标题，配蓝色标识条，替代大面积居中标题。"""
@@ -2266,6 +2367,7 @@ class CourseApp(App):
             )
         )
 
+        self.empty_form = self.form_state()
         return c
 
     def on_course_template_selected(self, spinner, selected):
@@ -2469,6 +2571,7 @@ class CourseApp(App):
         except Exception as e:self.notice("无法保存",str(e))
 
     def clear_form(self):
+        self.f_template.input.text = "不使用模板"
         self.editing_id=None
         self.f_date.input.text=date.today().isoformat(); self.f_start.input.text="16:00"; self.f_end.input.text="17:00"
         self.f_location.input.text = LOCATIONS[0]
@@ -2481,6 +2584,7 @@ class CourseApp(App):
         self.f_triple.input.text = ""
         self.f_total.input.text = ""
         self.f_teacher.input.text = ""
+        self.empty_form = self.form_state()
         if hasattr(self, "preview"):
             self.preview.text = "课时预览：填写日期和时间后保存时校验。"
 
@@ -2570,6 +2674,11 @@ class CourseApp(App):
         search_row.add_widget(search_btn)
 
         search_card.add_widget(search_row)
+        self.sort_field = "日期"
+        self.sort_desc = True
+        self.sort_bar = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(6))
+        self.draw_sort_bar()
+        search_card.add_widget(self.sort_bar)
 
         # ==========================
         # 统计信息
@@ -2680,6 +2789,22 @@ class CourseApp(App):
         return root
 
 
+    def draw_sort_bar(self):
+        self.sort_bar.clear_widgets()
+        for name in ("日期", "课时", "学生"):
+            active = self.sort_field == name
+            arrow = " ↓" if self.sort_desc else " ↑"
+            self.sort_bar.add_widget(self.button(
+                name + (arrow if active else ""),
+                lambda key=name: self.change_sort(key), 44, "blue" if active else "soft"
+            ))
+
+    def change_sort(self, field):
+        self.sort_desc = not self.sort_desc if field == self.sort_field else field != "学生"
+        self.sort_field = field
+        self.draw_sort_bar()
+        self.refresh_records()
+
     def reset_record_search(self):
         """清空搜索条件。"""
 
@@ -2697,9 +2822,7 @@ class CourseApp(App):
         try:
             keyword = self.search.text.strip()
 
-            rows = list(
-                self.db.get_records(keyword)
-            )
+            rows = sorted_courses(self.db.get_records(keyword), self.sort_field, self.sort_desc)
 
         except Exception as exc:
             self.notice(
@@ -2841,7 +2964,11 @@ class CourseApp(App):
 
         if keep_position:
 
+            batch = self._record_rows
+
             def restore_position(_dt):
+                if self._record_rows is not batch:
+                    return
 
                 new_range = max(
                     0,
@@ -2874,7 +3001,7 @@ class CourseApp(App):
             size_hint_y=None,
 
             padding=[
-                dp(15),
+                dp(24),
                 dp(13),
                 dp(15),
                 dp(13)
@@ -2886,6 +3013,24 @@ class CourseApp(App):
 
             radius=18
         )
+
+        with card.canvas.before:
+            Color(*get_subject_color(r.get("学科", "")))
+            card._subject_bar = RoundedRectangle(
+                pos=(0, 0),
+                size=(0, 0),
+                radius=[dp(2)]
+            )
+
+        def sync_subject_bar(widget, *_):
+            widget._subject_bar.pos = (widget.x + dp(8), widget.y + dp(9))
+            widget._subject_bar.size = (
+                dp(4),
+                max(0, widget.height - dp(18))
+            )
+
+        card.bind(pos=sync_subject_bar, size=sync_subject_bar)
+        sync_subject_bar(card)
 
         # 卡片高度由内容决定
         card.bind(
@@ -2944,18 +3089,17 @@ class CourseApp(App):
             )
         )
 
-        card.add_widget(
-            self.label(
-                (
-                    f"{r.get('学科', '')}  ·  "
-                    f"{r.get('年级', '')}  ·  "
-                    f"{course_type}  ·  "
-                    f"{count}人"
-                ),
-                color=COLORS["text_secondary"],
-                font_size="13sp"
-            )
+        subject = r.get("学科") or ""
+        subject_label = self.label(
+            (
+                f"{subject}  ·  {r.get('年级', '')}  ·  "
+                f"{course_type}  ·  {count}人"
+            ),
+            color=get_subject_color(subject),
+            font_size="13sp"
         )
+        subject_label.bold = True
+        card.add_widget(subject_label)
 
         card.add_widget(
             self.label(
@@ -3048,7 +3192,7 @@ class CourseApp(App):
             "red"
         )
 
-        delete_btn.size_hint_x = .48
+        delete_btn.size_hint_x = 1
 
         actions.add_widget(delete_btn)
 
@@ -3103,7 +3247,10 @@ class CourseApp(App):
         def do_delete(*_):
             self.db.soft_delete_record(rid)
             popup.dismiss()
-            self.refresh_records()
+            if self.sm.current == "calendar":
+                self.refresh_calendar()
+            else:
+                self.refresh_records()
 
         confirm.bind(on_release=do_delete)
 
@@ -3127,63 +3274,59 @@ class CourseApp(App):
         self.f_normal.input.text=str(r["正常课时"]);self.f_triple.input.text=str(r["三倍课时"]);self.f_total.input.text=str(r["总课时"])
         self.f_teacher.input.text=r.get("任课老师","")
 
+    def month_bar(self, navigate):
+        bar = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(4))
+        title = Label(font_name="ChineseFont", font_size="15sp", bold=True,
+                      color=COLORS["text"])
+        for caption, delta in (("上月", -1), ("下月", 1), ("今", 0)):
+            btn = self.button(caption, lambda step=delta: navigate(step), 46, "soft")
+            btn.padding = (0, 0)
+            btn.size_hint_x = None
+            btn.width = dp(52 if delta else 44)
+            bar.add_widget(btn)
+            if delta == -1:
+                bar.add_widget(title)
+        return bar, title
+
     def calendar_content(self):
-        c = self.column(dp(10))
-        c.padding = [dp(8), dp(10), dp(8), dp(14)]
+        self.calendar_day = date.today()
+        self.week_target = DateField("目标周日期（自动定位到周一）",
+                                     self.calendar_day.isoformat(), self.open_date_picker)
+        self.calendar_view = CalendarView(self, course_hours, shift_month)
+        return self.calendar_view
 
-        day_card = Surface(
-            orientation="vertical", padding=dp(12), spacing=dp(8),
-            size_hint_y=None, height=dp(270), bg=COLORS["surface"], radius=16
-        )
-        day_card.add_widget(self.section_title("当天课程"))
-        self.cal_date = DateField("选择日期", date.today().isoformat(), self.open_date_picker)
-        self.cal_filter = Field("老师筛选（可选）", "", "输入老师姓名")
-        day_card.add_widget(self.cal_date)
-        day_card.add_widget(self.cal_filter)
-        day_card.add_widget(self.button("查看当天课程", self.refresh_calendar, 42, "blue"))
-        c.add_widget(day_card)
-
-        self.cal_results = self.column(dp(7))
-        c.add_widget(self.cal_results)
-
-        week_card = Surface(
-            orientation="vertical", padding=dp(12), spacing=dp(8),
-            size_hint_y=None, height=dp(198), bg=COLORS["surface"], radius=16
-        )
-        week_card.add_widget(self.section_title("周课表管理"))
-        self.week_target = DateField(
-            "目标周日期（自动定位到周一）",
-            (date.today() - timedelta(days=date.today().weekday())).isoformat(),
-            self.open_date_picker
-        )
-        week_card.add_widget(self.week_target)
-        week_card.add_widget(self.button("复制上一周课表", self.copy_previous_week, 42, "soft"))
-        c.add_widget(week_card)
-        self.week_results = self.column(dp(5))
-        c.add_widget(self.week_results)
-        c.add_widget(self.button("刷新周课表", self.refresh_calendar, 42, "gray"))
-        return c
+    def load_calendar_month(self):
+        """按月读取当前月份，完整页面刷新时另行加载补齐日期。"""
+        self.calendar_view.render(current_only=True)
 
     def refresh_calendar(self):
-        if not hasattr(self,"cal_results"):return
-        self.cal_results.clear_widgets()
-        try:d=parse_date(self.cal_date.text)
-        except Exception as e:self.cal_results.add_widget(self.label(str(e)));return
-        teacher=self.cal_filter.text
-        rows=self.db.get_records_by_date(d.isoformat())
-        for r in rows:
-            if teacher and teacher not in (r.get("任课老师") or ""):continue
-            self.cal_results.add_widget(self.label(f"{r['开始时间']}-{r['结束时间']}  {r['学生姓名']}  {r['学科']}  {r['地点']}",44))
-        if not self.cal_results.children:self.cal_results.add_widget(self.label("当天没有匹配课程",36))
-        self.week_results.clear_widgets()
-        try:
-            monday=parse_date(self.week_target.text); monday-=timedelta(days=monday.weekday())
-            for i in range(7):
-                d2=monday+timedelta(days=i)
-                self.week_results.add_widget(self.label(f"{WEEKDAYS[i]} {d2.isoformat()}",28))
-                for r in self.db.get_records_by_date(d2.isoformat()):
-                    self.week_results.add_widget(self.label(f"  {r['开始时间']}-{r['结束时间']} {r['学生姓名']} {r['学科']}",28))
-        except Exception as e:self.week_results.add_widget(self.label(f"周课表日期错误：{e}",34))
+        self.calendar_view.refresh()
+
+    def form_state(self):
+        return tuple(getattr(self, "f_" + field).text for field in (
+            "date", "start", "end", "location", "count", "names", "subject",
+            "grade", "normal", "triple", "total", "teacher", "template"
+        ))
+
+    def calendar_create(self, day, start=None, template=None, edit=None):
+        if getattr(self, "editing_id", None) or self.form_state() != self.empty_form:
+            self.notice("录入页有未保存内容", "请先进入录入页保存或清空草稿，再从日历操作。")
+            return
+        if edit:
+            self.load_record(edit)
+            return
+        self.f_date.input.text = day.isoformat()
+        if start is not None:
+            end = min(start + 60, 1439)
+            self.f_start.input.text = f"{start//60:02}:{start%60:02}"
+            self.f_end.input.text = f"{end//60:02}:{end%60:02}"
+        self.go("add")
+        if template:
+            self.refresh_course_template_options()
+            label = next((k for k, t in self._course_template_map.items() if t == template), None)
+            if label:
+                self.f_template.input.text = label
+
     def copy_previous_week(self):
         try:
             target=parse_date(self.week_target.text); target-=timedelta(days=target.weekday())
@@ -3309,122 +3452,164 @@ class CourseApp(App):
         self.t_end.input.text="17:00"
         self.t_subject.input.text="数学"
 
+    def detail_card(self, background=None):
+        card = Surface(orientation="vertical", size_hint_y=None,
+                       padding=dp(10), spacing=dp(3), bg=background or COLORS["surface"])
+        card.bind(minimum_height=card.setter("height"))
+        return card
+
     def salary_content(self):
-        """工资统计页面：卡片高度随内容自动伸展，避免 Android 上文字和控件重叠。"""
-        c = self.column(dp(12))
-        c.padding = [dp(8), dp(10), dp(8), dp(18)]
-
-        # 统计月份卡片：不再使用固定高度，按标题、输入框和按钮实际高度计算。
-        query = Surface(
-            orientation="vertical",
-            padding=[dp(12), dp(12), dp(12), dp(12)],
-            spacing=dp(9),
-            size_hint_y=None,
-            bg=COLORS["surface"],
-            radius=16
-        )
-        query.bind(minimum_height=query.setter("height"))
-        query.add_widget(self.section_title("统计月份"))
-
-        self.sal_year = Field("年份", str(date.today().year))
-        self.sal_month = Field("月份", str(date.today().month))
-        query.add_widget(self.sal_year)
-        query.add_widget(self.sal_month)
-        query.add_widget(self.button(
-            "计算工资并导出明细", self.calculate_salary, 46, "blue"
-        ))
-        c.add_widget(query)
-
-        # 加班说明卡片：说明文字自动换行并撑开卡片。
-        overtime_note = Surface(
-            orientation="vertical",
-            padding=[dp(12), dp(10), dp(12), dp(10)],
-            spacing=dp(6),
-            size_hint_y=None,
-            bg=(0.91, 0.96, 1, 1),
-            radius=14
-        )
-        overtime_note.bind(minimum_height=overtime_note.setter("height"))
-        overtime_note.add_widget(self.label(
-            "加班统计", color=COLORS["primary_dark"], font_size="13sp"
-        ))
-        overtime_note.add_widget(self.label(
-            "自动读取课程记录中的三倍课时；三倍课时大于 0 即视为加班，无需单独录入。",
-            color=COLORS["text_secondary"], font_size="12sp"
-        ))
-        c.add_widget(overtime_note)
-
-        # 统计结果可能包含多条加班明细，使用自适应高度，允许完整滚动查看。
-        result_card = Surface(
-            orientation="vertical",
-            padding=[dp(12), dp(12), dp(12), dp(12)],
-            spacing=dp(8),
-            size_hint_y=None,
-            bg=COLORS["surface"],
-            radius=16
-        )
-        result_card.bind(minimum_height=result_card.setter("height"))
-        result_card.add_widget(self.section_title("工资统计结果"))
-        self.salary_result = self.label(
-            "选择月份后，点击上方按钮计算工资。",
-            color=COLORS["text"],
-            font_size="13sp"
-        )
-        result_card.add_widget(self.salary_result)
-        c.add_widget(result_card)
-
-        c.add_widget(self.label(
-            "固定工资参数沿用原代码：基本工资 2000、晚托 1000、全勤 100、教师资格证补贴 400。",
-            color=COLORS["text_secondary"],
-            font_size="11sp"
-        ))
+        c = self.column(dp(10))
+        self.salary_month = date.today().replace(day=1)
+        bar, self.salary_title = self.month_bar(self.navigate_salary)
+        c.add_widget(bar)
+        self.salary_summary = self.column()
+        c.add_widget(self.salary_summary)
+        c.add_widget(self.button("计算工资并导出明细", self.calculate_salary))
+        # 保留直接跳转指定年月的入口，跨年时无需逐月翻页。
+        jump = BoxLayout(size_hint_y=None, height=dp(68), spacing=dp(8))
+        self.sal_year = Field("年份", str(self.salary_month.year))
+        self.sal_month = Field("月份", str(self.salary_month.month))
+        jump.add_widget(self.sal_year)
+        jump.add_widget(self.sal_month)
+        jump.add_widget(self.button("查看", self.refresh_salary, 44, "soft"))
+        c.add_widget(jump)
+        self.salary_details = self.column()
+        c.add_widget(self.salary_details)
         return c
 
-    def calculate_salary(self):
+    def navigate_salary(self, delta):
+        month = shift_month(self.salary_month, delta) if delta else date.today()
+        self.sal_year.input.text = str(month.year)
+        self.sal_month.input.text = str(month.month)
+        self.refresh_salary()
+
+    def refresh_salary(self):
+        self.salary_summary.clear_widgets()
+        self.salary_details.clear_widgets()
         try:
-            year = int(self.sal_year.text)
-            month = int(self.sal_month.text)
-
-            # 传入全部历史记录，保证跨月自然周的信息费首次归属正确。
-            rows = self.db.get_records()
-
-            month_rows = [
-                r for r in rows
-                if parse_date(r["日期"]).year == year
-                and parse_date(r["日期"]).month == month
-            ]
-
-            if not month_rows:
-                self.notice("工资统计", "该月没有课程记录")
+            month = date(int(self.sal_year.text), int(self.sal_month.text), 1)
+            self.salary_month = month
+            self.salary_title.text = month.strftime("%Y年%m月")
+            # 全部历史用于自然周跨月去重，浏览月份时不触发导出。
+            result = salary_for_month(self.db.get_records(), month.year, month.month)
+            if not result["rows"]:
+                self.salary_summary.add_widget(self.label("该月没有课程记录，可切换月份查看。"))
                 return
+            self.render_salary(result)
+            return result
+        except Exception as exc:
+            self.salary_summary.add_widget(self.label(f"无法统计，请核对年月和课程数据。{exc}"))
 
-            # 原工资计算公式保持不变。
-            result = salary_for_month(rows, year, month)
+    def render_salary(self, result):
+        rows = result["rows"]
+        hero = HeroBanner(orientation="vertical", size_hint_y=None, padding=dp(15),
+                          spacing=dp(4), bg=COLORS["primary_dark"])
+        hero.bind(minimum_height=hero.setter("height"))
+        white = COLORS["surface"]
+        hero.add_widget(self.label("当月总收入  /  元", color=white, font_size="13sp"))
+        amount = self.label(f"{result['total_salary']:,.2f}", color=white, font_size="32sp")
+        amount.bold = True
+        hero.add_widget(amount)
+        hours = sum(row["总课时"] for row in rows)
+        days = len({row["日期"] for row in rows})
+        hero.add_widget(self.label(f"{hours:g} 总课时    ·    {days} 天授课    ·    {len(rows)} 节",
+                                   color=white, font_size="13sp"))
+        self.salary_summary.add_widget(hero)
 
-            from exporter import export_salary
+        card = self.detail_card()
+        bar = SalaryBreakdownBar()
+        bar.set_values(result["fixed_salary"], result["lesson_salary"], result["info_fee"])
+        card.add_widget(bar)
+        grid = GridLayout(cols=2, spacing=dp(4), size_hint_y=None)
+        grid.bind(minimum_height=grid.setter("height"))
+        for caption, key, color in (
+            ("固定工资", "fixed_salary", COLORS["primary"]),
+            ("课时费（含加班）", "lesson_salary", (0.05, 0.45, 0.34, 1)),
+            ("信息费合计", "info_fee", (0.69, 0.39, 0.04, 1)),
+            (f"其中加班增额 · {len(result['overtime_rows'])}节", "overtime_salary", COLORS["primary_dark"]),
+        ):
+            tile = self.detail_card(COLORS["background"])
+            tile.add_widget(self.label(caption, color=color, font_size="12sp"))
+            tile.add_widget(self.label(f"¥ {result[key]:,.2f}", font_size="17sp"))
+            grid.add_widget(tile)
+        card.add_widget(grid)
+        card.add_widget(self.label("三倍课时计为加班，增额已包含在课时费中。", font_size="12sp"))
+        self.salary_summary.add_widget(card)
 
-            filename = f"{year}年{month}月工资统计.xlsx"
+        details = self.salary_details
+        details.add_widget(self.section_title("固定工资与校区汇总"))
+        fixed = self.detail_card()
+        for key in ("基本工资", "晚托", "全勤", "教师资格证补贴"):
+            fixed.add_widget(self.label(f"{key}    ¥ {result['summary'][key]:,.2f}", font_size="13sp"))
+        details.add_widget(fixed)
+        for name, values in result["location_totals"].items():
+            item = self.detail_card()
+            item.add_widget(self.label(f"{name}    ¥ {values['校区合计']:,.2f}",
+                                       color=COLORS["primary_dark"]))
+            item.add_widget(self.label(
+                f"{values['总课时']:g} 课时    课时费 {values['课时费']:.2f}    "
+                f"信息费 {values['学生信息费']:.2f}", font_size="13sp"))
+            details.add_widget(item)
+
+        details.add_widget(self.section_title("每周收入明细"))
+        # 两个列表由同一计算函数按相同时间顺序生成，避免同名同时间记录互相覆盖。
+        overtime = iter(result["overtime_rows"])
+        previous = None
+        for row in rows:
+            day = parse_date(row["日期"])
+            monday = day - timedelta(days=day.weekday())
+            if previous != monday:
+                previous = monday
+                week = self.detail_card(COLORS["primary_light"])
+                sunday = monday + timedelta(days=6)
+                week.add_widget(self.label(f"{monday:%m/%d} — {sunday:%m/%d}",
+                                           color=COLORS["primary_dark"]))
+                fee = result["info_fee_weeks"].get(monday)
+                if fee:
+                    self.salary_badge(week, f"含信息费   ¥ {fee['fee']:.2f}", (0.67, 0.35, 0.02, 1))
+                    week.add_widget(self.label("、".join(fee["students"]), font_size="13sp"))
+                details.add_widget(week)
+            item = self.detail_card()
+            line = GridLayout(cols=2, size_hint_y=None)
+            line.bind(minimum_height=line.setter("height"))
+            line.add_widget(self.label(f"{day:%m/%d}  {row['开始时间']}–{row['结束时间']}",
+                                       font_size="13sp"))
+            wage = self.label(f"¥ {row['课时工资']:,.2f}", color=COLORS["primary_dark"], font_size="16sp")
+            wage.halign = "right"
+            line.add_widget(wage)
+            item.add_widget(line)
+            item.add_widget(self.label(
+                f"{row.get('学生姓名') or '未填写'}   {row.get('学科', '')}   {row['总课时']:g} 课时"))
+            if row["三倍课时"] > 0:
+                extra = next(overtime)
+                tag = "节假日加班" if day in self.holidays else "周末加班" if day.weekday() >= 5 else "加班"
+                self.salary_badge(item, f"{tag}   已含增额 ¥ {extra['加班增加工资']:.2f}", COLORS["danger"])
+                item.add_widget(self.label(
+                    f"实际 {extra['实际加班课时']:g}   折算 {extra['三倍折算课时']:g}   "
+                    f"增加 {extra['额外增加课时']:g} 课时", font_size="12sp"))
+            if hours_adjusted(row):
+                self.salary_badge(item, "课时与自动值不同", COLORS["primary_dark"])
+            details.add_widget(item)
+
+    def salary_badge(self, card, text, color):
+        badge = Surface(bg=(*color[:3], 0.10), radius=10, padding=dp(3), size_hint_y=None)
+        badge.bind(minimum_height=badge.setter("height"))
+        badge.add_widget(self.label(text, color=color, font_size="12sp"))
+        card.add_widget(badge)
+
+    def calculate_salary(self):
+        result = self.refresh_salary()
+        if not result:
+            return
+        try:
+            year, month = self.salary_month.year, self.salary_month.month
+            from exporter import export_salary, excel_filename
+
+            filename = excel_filename(self.salary_month, monthly=True)
             path = os.path.join(app_data_dir(), filename)
 
             path = export_salary(path, result)
-
-            location_text = "\n".join(
-                f"{name}：课时 {v['总课时']:.2f}，"
-                f"课时费 {v['课时费']:.2f}元，"
-                f"信息费 {v['学生信息费']:.2f}元，"
-                f"校区合计 {v['校区合计']:.2f}元"
-                for name, v in result["location_totals"].items()
-            ) or "暂无校区统计"
-
-            overtime_detail = "\n".join(
-                f"{r['学生姓名']}：{r['日期']} "
-                f"{r['开始时间']}-{r['结束时间']}，"
-                f"实际加班{r['实际加班课时']:g}课时，"
-                f"三倍折算{r['三倍折算课时']:g}课时，"
-                f"额外增加{r['额外增加课时']:g}课时，"
-                f"增加工资{r['加班增加工资']:.2f}元"
-                for r in result.get("overtime_rows", [])
-            ) or "本月无加班记录"
 
             overtime_text = "\n".join(
                 f"{r['学生姓名']} {r['日期']}："
@@ -3434,29 +3619,6 @@ class CourseApp(App):
                 f"增加{r['加班增加工资']:.2f}元"
                 for r in result.get("overtime_rows", [])
             ) or "本月无加班记录"
-
-            # Android：等待用户选择保存位置。
-            if platform == "android":
-                save_text = "等待选择手机保存位置"
-            else:
-                save_text = f"已保存：{path}"
-
-            self.salary_result.text = (
-                f"{year}年{month}月工资统计\n"
-                f"固定工资：{result['fixed_salary']:.2f}元\n"
-                f"课时工资：{result['lesson_salary']:.2f}元\n"
-                f"加班工资差额（已包含在课时费中）："
-                f"{result['overtime_salary']:.2f}元\n"
-                f"学生信息费：{result['info_fee']:.2f}元\n\n"
-                f"加班明细：\n{overtime_detail}\n"
-                f"本月工资：{result['total_salary']:.2f}元\n\n"
-                f"分校区统计：\n{location_text}\n\n"
-                + "\n".join(
-                    f"{k}：{v:.2f}元"
-                    for k, v in result["summary"].items()
-                )
-                + f"\n\n{save_text}"
-            )
 
             if platform == "android":
                 self._save_export_file(
@@ -3504,114 +3666,65 @@ class CourseApp(App):
     def open_cloud_config(self):
         """打开百度网盘配置与授权入口。"""
         paths = self._cloud_paths()
-        saved_key = ""
-
-        if paths["config"].exists():
-            try:
-                saved = json.loads(paths["config"].read_text(encoding="utf-8"))
-                saved_key = saved.get("client_id", "")
-            except Exception:
-                pass
-
-        root = BoxLayout(
-            orientation="vertical",
-            spacing=dp(10),
-            padding=dp(14)
-        )
-
-        self._cloud_key_field = Field(
-            "百度网盘 AppKey",
-            saved_key,
-            "填写百度开放平台应用的 AppKey"
-        )
-        self._cloud_secret_field = Field(
-            "百度网盘 SecretKey",
-            "",
-            "首次配置时填写；已配置时留空表示沿用原值"
-        )
+        from cloud_backup import CloudBackupClient
+        try:
+            config = CloudBackupClient.load_config(paths["config"])
+        except Exception as exc:
+            self.notice("配置读取失败", str(exc))
+            return
+        root = self.column(dp(10))
+        root.padding = dp(10)
+        scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
+        scroll.add_widget(root)
+        popup = Popup(title="百度网盘配置与授权", title_font="ChineseFont", title_size="17sp",
+                      title_color=COLORS["text"], content=scroll, size_hint=(.94, .86),
+                      background="", background_color=(1,1,1,1))
+        self._cloud_key_field = Field("百度网盘 AppKey", config["client_id"])
+        self._cloud_folder = Field("已授权的网盘应用目录", config["app_folder"])
+        self._cloud_secret_field = Field("SecretKey · 仅本机保存", "", "同一应用留空沿用原值")
         self._cloud_secret_field.input.password = True
+        for field in (self._cloud_key_field, self._cloud_folder, self._cloud_secret_field):
+            root.add_widget(field)
+            field.input.bind(focus=lambda w, active: Clock.schedule_once(
+                lambda dt: scroll.scroll_to(w, padding=dp(12)), .25) if active else None)
+        root.add_widget(self.label("可直接发起授权。完成授权需对应的 SecretKey。更换应用后可能需重新授权。",
+                                   font_size="12sp", color=COLORS["text_secondary"]))
 
-        root.add_widget(self._cloud_key_field)
-        root.add_widget(self._cloud_secret_field)
+        def reset():
+            try:
+                defaults = CloudBackupClient.reset_config(paths["config"])
+            except Exception as exc:
+                self.notice("恢复失败", str(exc))
+                return
+            self._cloud_key_field.input.text = defaults["client_id"]
+            self._cloud_folder.input.text = defaults["app_folder"]
+            self._cloud_secret_field.input.text = ""
+            self.notice("已恢复默认配置", "已有授权凭证文件未更改。")
 
-        tip = Label(
-            text="凭证只保存在本机应用私有目录，不会写入 APK 或上传到云端。",
-            font_name="ChineseFont",
-            font_size="11sp",
-            color=COLORS["text_secondary"],
-            size_hint_y=None,
-            height=dp(42),
-            halign="left",
-            valign="middle"
-        )
-        tip.bind(size=lambda w, *_: setattr(w, "text_size", w.size))
-        root.add_widget(tip)
+        def save():
+            try:
+                self._save_cloud_config()
+                popup.dismiss()
+            except Exception as exc:
+                self.notice("保存失败", str(exc))
 
-        actions = BoxLayout(
-            size_hint_y=None,
-            height=dp(46),
-            spacing=dp(10)
-        )
-        popup = Popup(
-            title="百度网盘配置与授权",
-            title_font="ChineseFont",
-            title_size="17sp",
-            content=root,
-            size_hint=(.92, .58),
-            auto_dismiss=False,
-            background="",
-            background_color=(1, 1, 1, 1),
-            separator_color=(0.78, 0.84, 0.92, 1)
-        )
-
-        cancel = Button(
-            text="取消",
-            font_name="ChineseFont",
-            background_normal="",
-            background_down="",
-            background_color=(0.90, 0.93, 0.97, 1),
-            color=COLORS["text"]
-        )
-        start = Button(
-            text="保存并开始授权",
-            font_name="ChineseFont",
-            background_normal="",
-            background_down="",
-            background_color=COLORS["primary"],
-            color=(1, 1, 1, 1)
-        )
-        cancel.bind(on_release=lambda *_: popup.dismiss())
-        start.bind(
-            on_release=lambda *_: self._save_and_start_cloud_authorization(popup)
-        )
-        actions.add_widget(cancel)
-        actions.add_widget(start)
-        root.add_widget(actions)
+        root.add_widget(self.button("保存并开始授权", lambda: self._save_and_start_cloud_authorization(popup)))
+        root.add_widget(self.button("仅保存配置", save, 44, "soft"))
+        root.add_widget(self.button("恢复默认配置", reset, 44, "soft"))
+        root.add_widget(self.button("关闭", popup.dismiss, 44, "gray"))
         popup.open()
+        return popup
+
+    def _save_cloud_config(self):
+        from cloud_backup import CloudBackupClient
+        return CloudBackupClient.save_config(self._cloud_paths()["config"], self._cloud_key_field.text,
+                                             self._cloud_secret_field.text, self._cloud_folder.text)
 
     def _save_and_start_cloud_authorization(self, popup):
-        """保存配置、生成授权链接并打开系统浏览器。"""
         from cloud_backup import CloudBackupClient
-
         paths = self._cloud_paths()
-        client_id = self._cloud_key_field.text
-        client_secret = self._cloud_secret_field.text
-
-        if not client_secret and paths["config"].exists():
-            try:
-                old_config = json.loads(
-                    paths["config"].read_text(encoding="utf-8")
-                )
-                client_secret = old_config.get("client_secret", "")
-            except Exception:
-                pass
-
         try:
-            CloudBackupClient.save_config(
-                paths["config"],
-                client_id,
-                client_secret
-            )
+            self._save_cloud_config()
             client = CloudBackupClient(
                 paths["config"],
                 paths["token"]
@@ -3643,11 +3756,16 @@ class CourseApp(App):
 
     def _open_cloud_code_dialog(self):
         """接收用户从百度授权回调页面复制的 code 和 state。"""
-        root = BoxLayout(
-            orientation="vertical",
-            spacing=dp(10),
-            padding=dp(14)
-        )
+        from cloud_backup import CloudBackupClient
+        root = self.column(dp(10))
+        root.padding = dp(10)
+        scroll = ScrollView(do_scroll_x=False)
+        scroll.add_widget(root)
+        needs_secret = not CloudBackupClient.load_config(self._cloud_paths()["config"]).get("client_secret")
+        if needs_secret:
+            secret = Field("百度网盘 SecretKey", "", "完成授权时必填")
+            secret.input.password = True
+            root.add_widget(secret)
 
         code_field = Field(
             "授权 code",
@@ -3684,8 +3802,8 @@ class CourseApp(App):
             title="完成百度网盘授权",
             title_font="ChineseFont",
             title_size="17sp",
-            content=root,
-            size_hint=(.92, .62),
+            content=scroll, title_color=COLORS["text"],
+            size_hint=(.94, .82),
             auto_dismiss=False,
             background="",
             background_color=(1, 1, 1, 1),
@@ -3709,13 +3827,20 @@ class CourseApp(App):
             color=(1, 1, 1, 1)
         )
         cancel.bind(on_release=lambda *_: popup.dismiss())
-        submit.bind(
-            on_release=lambda *_: self._submit_cloud_authorization(
-                popup,
-                code_field.text,
-                state_field.text
-            )
-        )
+        def finish(*_):
+            if needs_secret:
+                if not secret.text:
+                    self.notice("请填写 SecretKey", "请输入此应用对应的 SecretKey。")
+                    return
+                try:
+                    path = self._cloud_paths()["config"]
+                    config = CloudBackupClient.load_config(path)
+                    CloudBackupClient.save_config(path, config["client_id"], secret.text)
+                except Exception as exc:
+                    self.notice("配置保存失败", str(exc))
+                    return
+            self._submit_cloud_authorization(popup, code_field.text, state_field.text)
+        submit.bind(on_release=finish)
         actions.add_widget(cancel)
         actions.add_widget(submit)
         root.add_widget(actions)
@@ -3788,7 +3913,7 @@ class CourseApp(App):
         data_card.add_widget(self.button("从 JSON 备份恢复", self.restore_json, 44, "gray"))
         data_card.add_widget(self.button("配置 / 授权百度网盘", self.open_cloud_config, 44, "blue"))
         data_card.add_widget(self.label(
-            "首次使用需完成百度网盘授权；凭证保存在本机应用私有目录。",
+            "云备份包含课程和个人日程（含已删除数据）。首次使用请授权。",
             36, COLORS["text_secondary"], "11sp"
         ))
         data_card.add_widget(self.button(
@@ -3803,7 +3928,8 @@ class CourseApp(App):
             44,
             "blue"
         ))
-        data_card.height = dp(560)
+        data_card.bind(minimum_height=data_card.setter("height"))
+        data_card.height = data_card.minimum_height
         c.add_widget(data_card)
 
         update_card = Surface(
@@ -4381,9 +4507,9 @@ class CourseApp(App):
 
     def export_records(self):
         try:
-            from exporter import export_records
+            from exporter import export_records, excel_filename
 
-            filename = "MonthlyRecord.xlsx"
+            filename = excel_filename(date.today())
             path = os.path.join(app_data_dir(), filename)
 
             path = export_records(
@@ -4436,30 +4562,17 @@ class CourseApp(App):
             )
 
             # 在主线程读取当前数据，保持备份内容一致。
-            from cloud_backup import serialize_backup_data
+            raw = self.backup_bytes()
 
-            raw = serialize_backup_data(
-                records=self.db.get_records(include_deleted=True),
-                templates=self.templates,
-                holidays=[
-                    x.isoformat()
-                    for x in sorted(self.holidays)
-                ],
-                created_at=datetime.now().isoformat(timespec="seconds"),
-            )
-
-            filename = (
-                "course_backup_"
-                + datetime.now().strftime("%Y%m%d_%H%M%S")
-                + ".json"
-            )
+            from cloud_backup import backup_filename
+            filename = backup_filename()
 
         except Exception as exc:
             self.notice("准备云端备份失败", str(exc))
             return
 
         self._cloud_upload_running = True
-        self.notice("正在备份", "正在将课程数据上传到百度网盘，请稍候。")
+        self.notice("正在备份", "正在将课程与个人日程上传到百度网盘，请稍候。")
 
         def worker():
             try:
@@ -4687,7 +4800,7 @@ class CourseApp(App):
             text=(
                 f"确定从百度网盘恢复以下备份吗？\n\n"
                 f"{name}\n\n"
-                "恢复将替换当前课程记录、课程模板和节假日配置。"
+                "下载后将预览课程、个人日程和配置的恢复范围。"
                 "恢复前会自动创建本地数据库快照。"
             ),
             font_name="ChineseFont",
@@ -4727,7 +4840,7 @@ class CourseApp(App):
         )
 
         confirm = Button(
-            text="下载并恢复",
+            text="下载并预览",
             font_name="ChineseFont",
             background_normal="",
             background_down="",
@@ -4807,29 +4920,18 @@ class CourseApp(App):
             self._cloud_restore_running = False
             self.notice("无法启动下载", str(exc))
 
+    def backup_bytes(self):
+        from cloud_backup import serialize_backup_data
+        return serialize_backup_data(
+            **self.db.backup_tables(), templates=self.templates,
+            holidays=[day.isoformat() for day in sorted(self.holidays)],
+            created_at=datetime.now().isoformat(timespec="seconds"))
+
     def backup_json(self):
-        """生成包含课程、模板和节假日配置的 JSON 备份。"""
-
-        filename = "course_backup.json"
-
-        data = {
-            "backup_version": 2,
-            "created_at": datetime.now().isoformat(timespec="seconds"),
-            "records": self.db.get_records(include_deleted=True),
-            "templates": self.templates,
-            "holidays": [
-                x.isoformat()
-                for x in sorted(self.holidays)
-            ],
-        }
-
+        from cloud_backup import backup_filename
+        filename = backup_filename()
         try:
-            raw = json.dumps(
-                data,
-                ensure_ascii=False,
-                indent=2
-            ).encode("utf-8")
-
+            raw = self.backup_bytes()
             if platform == "android":
                 self._open_android_save_picker(
                     raw,
@@ -4845,6 +4947,10 @@ class CourseApp(App):
 
             else:
                 path = Path(app_data_dir()) / filename
+                suffix = 1
+                while path.exists():
+                    path = Path(app_data_dir()) / f"{Path(filename).stem}_{suffix:02d}.json"
+                    suffix += 1
                 temp_path = path.with_name(path.name + ".tmp")
 
                 try:
@@ -4895,16 +5001,33 @@ class CourseApp(App):
 
             return
 
-        # 桌面端保留原来的本地备份路径。
-        path = Path(app_data_dir()) / "course_backup.json"
+        from cloud_backup import is_backup_name
+        directory = Path(app_data_dir())
+        files = sorted((p for p in directory.iterdir() if p.is_file() and is_backup_name(p.name)),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+        box = self.column()
+        scroll = ScrollView(do_scroll_x=False)
+        scroll.add_widget(box)
+        dialog = Popup(title="选择本地备份", title_font="ChineseFont", title_color=COLORS["text"],
+                       content=scroll, size_hint=(.94,.75), background="", background_color=(1,1,1,1))
 
-        if not path.exists():
-            self.notice(
-                "未找到备份",
-                "请先生成 JSON 备份文件。"
-            )
-            return
+        def select(path):
+            dialog.dismiss()
+            self._read_desktop_backup(path)
 
+        def browse():
+            from tkinter import filedialog
+            path = filedialog.askopenfilename(initialdir=str(directory), filetypes=[("JSON", "*.json")])
+            if path:
+                select(path)
+        box.add_widget(self.button("选择其他 JSON 文件", browse))
+        for path in files:
+            option = self.button(path.name, lambda p=path: select(p), 48, "soft")
+            option.font_size = "12sp"
+            box.add_widget(option)
+        dialog.open()
+
+    def _read_desktop_backup(self, path):
         try:
             with open(path, "r", encoding="utf-8-sig") as f:
                 data = json.load(f)
@@ -4915,119 +5038,35 @@ class CourseApp(App):
             self.notice("恢复失败", str(exc))
 
     def _restore_json_data(self, data):
-        """验证 JSON 数据，并安全恢复课程记录和配置。"""
-
         try:
-            records = validate_restore_records(data)
-
-            templates = data.get(
-                "templates",
-                {
-                    "weekly_templates": [],
-                    "teachers": {}
-                }
-            )
-
-            holidays_raw = data.get(
-                "holidays",
-                [
-                    x.isoformat()
-                    for x in sorted(self.holidays)
-                ]
-            )
-
-            if not isinstance(records, list):
-                raise ValueError(
-                    "备份中的 records 必须是列表。"
-                )
-
-            if not isinstance(templates, dict):
-                raise ValueError(
-                    "备份中的 templates 必须是对象。"
-                )
-
-            if not isinstance(
-                templates.get("weekly_templates", []),
-                list
-            ):
-                raise ValueError("课程模板列表格式错误。")
-
-            if not isinstance(
-                templates.get("teachers", {}),
-                dict
-            ):
-                raise ValueError("教师配置格式错误。")
-
-            if not isinstance(holidays_raw, list):
-                raise ValueError("节假日配置必须是日期列表。")
-
-            # 预先解析所有日期，避免恢复到一半才发现配置错误。
-            holidays = {
-                parse_date(x)
-                for x in holidays_raw
-            }
-
-            # 先为当前数据库生成快照。
-            db_backup = self.db.create_backup(keep=20)
-
-            old_templates = self.templates
-            old_holidays = set(self.holidays)
-
-            # 配置先写入；失败时恢复旧配置。
-            try:
-                self.templates = templates
-                self.persist_templates()
-
-                save_holidays(
-                    holidays,
-                    self.holidays_path
-                )
-
-                # 数据库替换仍然使用原来的事务机制。
-                self.db.replace_records(
-                    records,
-                    backup=False
-                )
-
-            except Exception:
-                self.templates = old_templates
-
-                try:
-                    self.persist_templates()
-
-                    save_holidays(
-                        old_holidays,
-                        self.holidays_path
-                    )
-
-                except Exception as rollback_exc:
-                    print(
-                        "恢复配置回滚失败，请检查本地模板/节假日文件："
-                        f"{rollback_exc}"
-                    )
-
-                raise
-
-            self.holidays = holidays
-            set_holidays(holidays)
-
-            if hasattr(self, "template_box"):
-                self.refresh_templates()
-
-            if hasattr(self, "holiday_field"):
-                self.holiday_field.input.text = "、".join(
-                    x.isoformat()
-                    for x in sorted(holidays)
-                )
-
-            self.notice(
-                "恢复完成",
-                f"课程记录和配置已恢复。\n"
-                f"恢复前数据库备份：{db_backup}"
-            )
-
+            preview = restore_preview(self.db, data)
         except Exception as exc:
-            self.notice("恢复失败", str(exc))
+            self.notice("备份校验失败", str(exc))
+            return
+        modal, box = self.calendar_view.sheet("恢复预览")
+        box.add_widget(self.label(preview))
+        box.add_widget(self.button("取消", modal.dismiss, 44, "soft"))
+
+        def confirm():
+            modal.dismiss()
+            try:
+                if restore_preview(self.db, data) != preview:
+                    raise ValueError("当前数据已变化，请重新预览")
+                snapshot = restore_backup(self.db, data, self.templates_path, self.holidays_path)
+            except Exception as exc:
+                self.notice("恢复失败", str(exc))
+                return
+            self.templates = self.load_templates()
+            self.holidays = load_holidays(self.holidays_path)
+            set_holidays(self.holidays)
+            self.refresh_templates()
+            self.refresh_course_template_options()
+            if hasattr(self, "holiday_field"):
+                self.holiday_field.input.text = "、".join(d.isoformat() for d in sorted(self.holidays))
+            self.reminders.refresh()
+            self.notice("恢复完成", f"恢复前数据库快照：{snapshot}")
+
+        box.add_widget(self.button("确认覆盖并恢复", confirm, 48, "red"))
 
 if __name__ == "__main__":
     CourseApp().run()

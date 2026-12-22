@@ -20,6 +20,28 @@ from pathlib import Path
 
 
 EXPECTED_FOLDER = "/apps/课程管家"
+DEFAULT_APP_KEY = "fDW3hgdpPiGQxpkkeyLyVf1knB7iD08J"
+
+
+def backup_filename(now=None):
+    return (now or datetime.now()).strftime("课程日历备份_%Y-%m-%d_%H%M%S.json")
+
+
+def is_backup_name(name):
+    if not isinstance(name, str) or "/" in name or chr(92) in name:
+        return False
+    stem, ext = os.path.splitext(name)
+    return ext.lower() == ".json" and (stem == "course_backup" or
+            stem.startswith(("course_backup_", "课程日历备份_")))
+
+
+def cloud_folder(value):
+    folder = value.strip().rstrip("/")
+    if not folder.startswith("/apps/") or any(part in ("", ".", "..") for part in folder.split("/")[2:]):
+        raise CloudBackupError("请填写有效的百度网盘应用目录。")
+    return folder
+
+
 USER_AGENT = "CourseManager/1.0 (Baidu Netdisk API)"
 
 
@@ -40,15 +62,20 @@ DEFAULT_TOKEN_URL = "https://pan.baidu.com/xpan/oauth/code2token"
 DEFAULT_REFRESH_URL = "https://pan.baidu.com/xpan/oauth/refreshtoken"
 
 
-def serialize_backup_data(records, templates, holidays, created_at):
+def serialize_backup_data(records, templates, holidays, created_at,
+                          calendar_events=None, calendar_event_exceptions=None):
     """将课程和配置序列化为 App 使用的 JSON 备份格式。"""
     data = {
-        "backup_version": 2,
+        "backup_version": 3,
+        "calendar_events": [] if calendar_events is None else calendar_events,
+        "calendar_event_exceptions": [] if calendar_event_exceptions is None else calendar_event_exceptions,
         "created_at": created_at,
         "records": records,
         "templates": templates,
         "holidays": holidays,
     }
+    from restore_validation import validate_backup
+    validate_backup(data)
     return json.dumps(
         data,
         ensure_ascii=False,
@@ -62,27 +89,43 @@ class CloudBackupError(Exception):
 
 class CloudBackupClient:
     @staticmethod
-    def save_config(config_path, client_id, client_secret):
-        """安全保存百度网盘应用配置。"""
-        client_id = str(client_id).strip()
-        client_secret = str(client_secret).strip()
-
-        if not client_id:
-            raise CloudBackupError("AppKey 不能为空。")
-        if not client_secret:
-            raise CloudBackupError("SecretKey 不能为空。")
-
-        config = {
-            "client_id": client_id,
-            "client_secret": client_secret,
+    def defaults():
+        return {
+            "client_id": DEFAULT_APP_KEY, "client_secret": "",
             "redirect_uri": "https://pan.baidu.com/union/oauth/authSuccess",
             "authorize_url": "https://pan.baidu.com/union/oauth/authorize",
-            "token_url": DEFAULT_TOKEN_URL,
-            "refresh_url": DEFAULT_REFRESH_URL,
-            "app_folder": EXPECTED_FOLDER
+            "token_url": DEFAULT_TOKEN_URL, "refresh_url": DEFAULT_REFRESH_URL,
+            "app_folder": EXPECTED_FOLDER,
         }
 
-        CloudBackupClient._save_secure_json(config_path, config)
+    @classmethod
+    def load_config(cls, path):
+        data = cls.defaults()
+        if Path(path).exists():
+            data.update(cls._read_json(path))
+        data["client_id"] = data.get("client_id") or DEFAULT_APP_KEY
+        data["app_folder"] = cloud_folder(data.get("app_folder") or EXPECTED_FOLDER)
+        return data
+
+    @classmethod
+    def save_config(cls, config_path, client_id, client_secret="", app_folder=None):
+        config = cls.load_config(config_path)
+        client_id = client_id.strip() or DEFAULT_APP_KEY
+        if config["client_id"] != client_id:
+            config = cls.defaults()
+        config.update(client_id=client_id,
+                      client_secret=client_secret.strip() or config.get("client_secret", ""),
+                      app_folder=cloud_folder(app_folder or config["app_folder"]))
+        cls._save_secure_json(config_path, config)
+        return config
+
+    @classmethod
+    def reset_config(cls, path):
+        config = cls.defaults()
+        old = cls.load_config(path)
+        if old["client_id"] == DEFAULT_APP_KEY:
+            config["client_secret"] = old.get("client_secret", "")
+        cls._save_secure_json(path, config)
         return config
 
     def build_authorize_url(self, state_path):
@@ -132,6 +175,7 @@ class CloudBackupClient:
         if not code:
             raise CloudBackupError("授权码不能为空。")
 
+        self._require_secret()
         payload = {
             "client_id": self.config["client_id"],
             "client_secret": self.config["client_secret"],
@@ -197,7 +241,7 @@ class CloudBackupClient:
             raise CloudBackupError("授权响应中的 Token 有效期无效。")
 
         paths = result.get("authorized_paths", [])
-        if not isinstance(paths, list) or EXPECTED_FOLDER not in paths:
+        if not isinstance(paths, list) or self.folder not in paths:
             raise CloudBackupError("授权范围不包含课程管家应用目录，请重新授权。")
 
         token_data = {
@@ -224,7 +268,8 @@ class CloudBackupClient:
         self.token_path = Path(token_path)
         self.timeout = timeout
 
-        self.config = self._read_json(self.config_path)
+        self.config = self.load_config(self.config_path)
+        self.folder = self.config["app_folder"]
         self._validate_config()
 
     @staticmethod
@@ -243,14 +288,12 @@ class CloudBackupClient:
         return data
 
     def _validate_config(self):
-        if self.config.get("app_folder", "").rstrip("/") != EXPECTED_FOLDER:
-            raise CloudBackupError("百度网盘应用目录配置不正确。")
-
         if not self.config.get("client_id"):
             raise CloudBackupError("尚未配置百度网盘 AppKey。")
 
+    def _require_secret(self):
         if not self.config.get("client_secret"):
-            raise CloudBackupError("尚未配置百度网盘 SecretKey。")
+            raise CloudBackupError("完成授权或刷新凭证前，请在网盘设置中填写对应的 SecretKey。")
 
     @staticmethod
     def _save_secure_json(path, data):
@@ -287,7 +330,7 @@ class CloudBackupClient:
             raise CloudBackupError("百度网盘凭证缺少 Access Token。")
 
         paths = token.get("authorized_paths", [])
-        if not isinstance(paths, list) or EXPECTED_FOLDER not in paths:
+        if not isinstance(paths, list) or self.folder not in paths:
             raise CloudBackupError("百度网盘凭证未授权课程管家目录。")
 
         return token
@@ -393,6 +436,7 @@ class CloudBackupClient:
             "refresh_url", DEFAULT_REFRESH_URL
         )
 
+        self._require_secret()
         payload = {
             "client_id": self.config["client_id"],
             "client_secret": self.config["client_secret"],
@@ -449,7 +493,7 @@ class CloudBackupClient:
             raise CloudBackupError("Token 刷新响应中的有效期无效。")
 
         paths = result.get("authorized_paths", old_token.get("authorized_paths", []))
-        if not isinstance(paths, list) or EXPECTED_FOLDER not in paths:
+        if not isinstance(paths, list) or self.folder not in paths:
             raise CloudBackupError("刷新后的凭证没有课程管家目录权限。")
 
         new_token = {
@@ -501,51 +545,36 @@ class CloudBackupClient:
     def list_backups(self, page_size=100):
         """列出应用目录中的 JSON 备份，按修改时间倒序。"""
 
+        limit = max(1, min(int(page_size), 1000))
+        offset = 0
+        backups, seen = [], set()
+
         def build_url(access_token):
-            params = urllib.parse.urlencode({
-                "method": "list",
-                "access_token": access_token,
-                "dir": EXPECTED_FOLDER,
-                "order": "time",
-                "desc": 1,
-                "start": 0,
-                "limit": max(1, min(int(page_size), 1000)),
-                "web": 0,
-                "folder": 0
-            })
+            params = urllib.parse.urlencode(dict(method="list", access_token=access_token,
+                dir=self.folder, order="time", desc=1, start=offset, limit=limit, web=0, folder=0))
             return FILE_API + "?" + params
 
-        result = self._api_json(build_url)
-        files = result.get("list", [])
-
-        if not isinstance(files, list):
-            raise CloudBackupError("百度网盘文件列表格式异常。")
-
-        backups = []
-
-        for item in files:
-            if not isinstance(item, dict):
-                continue
-
-            name = item.get("server_filename", "")
-            if not (
-                isinstance(name, str)
-                and name.startswith("course_backup_")
-                and name.lower().endswith(".json")
-            ):
-                continue
-
-            fs_id = item.get("fs_id")
-            if fs_id is None:
-                continue
-
-            backups.append({
-                "name": name,
-                "fs_id": str(fs_id),
-                "size": item.get("size", 0),
-                "mtime": item.get("local_mtime", item.get("server_mtime", 0))
-            })
-
+        previous = None
+        while True:
+            files = self._api_json(build_url).get("list", [])
+            if not isinstance(files, list):
+                raise CloudBackupError("百度网盘文件列表格式异常。")
+            if files == previous:
+                break
+            for item in files:
+                if not isinstance(item, dict) or item.get("isdir") == 1:
+                    continue
+                name = item.get("server_filename")
+                fs_id = item.get("fs_id")
+                if not is_backup_name(name) or fs_id is None or str(fs_id) in seen:
+                    continue
+                seen.add(str(fs_id))
+                backups.append(dict(name=name, fs_id=str(fs_id), size=item.get("size", 0),
+                                    mtime=item.get("local_mtime", item.get("server_mtime", 0))))
+            if len(files) < limit:
+                break
+            previous = files
+            offset += len(files)
         return backups
 
     def upload_bytes(self, content, filename):
@@ -558,7 +587,7 @@ class CloudBackupClient:
         if not filename.lower().endswith(".json"):
             raise CloudBackupError("云端备份文件必须使用 JSON 扩展名。")
 
-        remote_path = EXPECTED_FOLDER + "/" + filename
+        remote_path = self.folder + "/" + filename
         file_size = len(content)
         file_md5 = hashlib.md5(content).hexdigest()
 
@@ -668,7 +697,7 @@ class CloudBackupClient:
                 "access_token": access_token,
                 "fsids": json.dumps([fs_id]),
                 "dlink": 1,
-                "path": EXPECTED_FOLDER
+                "path": self.folder
             })
             return MULTIMEDIA_API + "?" + params
 
@@ -684,11 +713,7 @@ class CloudBackupClient:
             raise CloudBackupError("百度返回的文件 ID 与请求不一致。")
 
         name = remote.get("server_filename") or remote.get("filename", "")
-        if not (
-            isinstance(name, str)
-            and name.startswith("course_backup_")
-            and name.lower().endswith(".json")
-        ):
+        if not is_backup_name(name):
             raise CloudBackupError("所选文件不是课程管家 JSON 备份。")
 
         dlink = remote.get("dlink")

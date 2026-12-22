@@ -14,7 +14,9 @@ orientation = portrait
 fullscreen = 0
 
 # 课程数据保存在应用私有目录；联网仅用于检查 GitHub 更新。
-android.permissions = INTERNET
+android.permissions = INTERNET,POST_NOTIFICATIONS,RECEIVE_BOOT_COMPLETED
+android.add_src = android_src
+p4a.hook = calendar_build_hook.py
 android.api = 35
 android.minapi = 24
 android.archs = arm64-v8a, armeabi-v7a

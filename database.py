@@ -14,6 +14,9 @@
 """
 
 import sqlite3
+import json
+from calendar_events import occurrences, parse_rule, matches
+from calendar_events import FIELDS, EX_FIELDS, validate_event, validate_calendar
 import uuid
 
 from pathlib import Path
@@ -37,7 +40,7 @@ COLUMNS = [
     "任课老师",
 ]
 
-DB_VERSION = 2
+DB_VERSION = 3
 DEFAULT_BACKUP_COUNT = 20
 
 
@@ -74,6 +77,7 @@ class Database:
         conn.row_factory = sqlite3.Row
 
         try:
+            conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("PRAGMA busy_timeout = 30000")
 
             yield conn
@@ -101,11 +105,11 @@ class Database:
         使用 SQLite 原生 backup API 创建迁移前快照。
         不直接复制数据库文件，兼容 WAL 模式。
         """
-        backup_dir = self.path.parent / "backups"
+        backup_dir = self.path.parent / "backups" / "migrations"
         backup_dir.mkdir(parents=True, exist_ok=True)
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        backup_path = backup_dir / f"course_manager_pre_v2_{timestamp}.db"
+        backup_path = backup_dir / f"course_manager_pre_v3_{timestamp}_{uuid.uuid4().hex}.db"
 
         destination = None
 
@@ -113,6 +117,8 @@ class Database:
             destination = sqlite3.connect(str(backup_path))
             conn.backup(destination)
             destination.commit()
+            if destination.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise RuntimeError("迁移快照完整性检查失败")
         except Exception:
             if backup_path.exists():
                 backup_path.unlink()
@@ -140,6 +146,14 @@ class Database:
                     "请使用较新版本的软件打开。"
                 )
 
+            if current_version == DB_VERSION:
+                return
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table'").fetchone():
+                # 写锁阻止其他写入；独立读连接执行 backup，避免写事务自锁。
+                with self.connect() as source:
+                    self._backup_connection(source)
+
             # 判断是否已经存在旧数据库
             table_exists = conn.execute("""
                 SELECT 1
@@ -154,10 +168,8 @@ class Database:
                     "SELECT COUNT(*) FROM records"
                 ).fetchone()[0]
 
-            # 旧数据库升级前必须先备份
-            if current_version < DB_VERSION and old_record_count > 0:
-                backup_path = self._backup_connection(conn)
-                print(f"数据库迁移前备份：{backup_path}")
+            if current_version == 2 and table_exists:
+                conn.execute("CREATE TEMP TABLE original AS SELECT * FROM records")
 
             # 创建课程表
             conn.execute("""
@@ -222,48 +234,49 @@ class Database:
                         f'ALTER TABLE records ADD COLUMN "{name}" {data_type}'
                     )
 
-            # 为旧记录补充同步信息
-            now = self._utc_now()
+            if current_version < 2:
+                # 为旧记录补充同步信息
+                now = self._utc_now()
 
-            rows = conn.execute("""
-                SELECT id, cloud_id, updated_at, sync_status
-                FROM records
-                ORDER BY id
-            """).fetchall()
+                rows = conn.execute("""
+                    SELECT id, cloud_id, updated_at, sync_status
+                    FROM records
+                    ORDER BY id
+                """).fetchall()
 
-            used_cloud_ids = set()
+                used_cloud_ids = set()
 
-            for row in rows:
+                for row in rows:
 
-                cloud_id = row["cloud_id"]
+                    cloud_id = row["cloud_id"]
 
-                # UUID 不存在或重复时重新生成
-                if not cloud_id or cloud_id in used_cloud_ids:
-                    cloud_id = str(uuid.uuid4())
+                    # UUID 不存在或重复时重新生成
+                    if not cloud_id or cloud_id in used_cloud_ids:
+                        cloud_id = str(uuid.uuid4())
 
-                    conn.execute("""
-                        UPDATE records
-                        SET cloud_id = ?
-                        WHERE id = ?
-                    """, (cloud_id, row["id"]))
+                        conn.execute("""
+                            UPDATE records
+                            SET cloud_id = ?
+                            WHERE id = ?
+                        """, (cloud_id, row["id"]))
 
-                used_cloud_ids.add(cloud_id)
+                    used_cloud_ids.add(cloud_id)
 
-                # 补充更新时间
-                if not row["updated_at"]:
-                    conn.execute("""
-                        UPDATE records
-                        SET updated_at = ?
-                        WHERE id = ?
-                    """, (now, row["id"]))
+                    # 补充更新时间
+                    if not row["updated_at"]:
+                        conn.execute("""
+                            UPDATE records
+                            SET updated_at = ?
+                            WHERE id = ?
+                        """, (now, row["id"]))
 
-                # 旧记录首次迁移时全部进入待同步状态
-                if not row["sync_status"]:
-                    conn.execute("""
-                        UPDATE records
-                        SET sync_status = 'pending'
-                        WHERE id = ?
-                    """, (row["id"],))
+                    # 旧记录首次迁移时全部进入待同步状态
+                    if not row["sync_status"]:
+                        conn.execute("""
+                            UPDATE records
+                            SET sync_status = 'pending'
+                            WHERE id = ?
+                        """, (row["id"],))
 
             # 创建同步状态表
             conn.execute("""
@@ -325,6 +338,12 @@ class Database:
                     "数据库迁移失败：课程 UUID 存在缺失或重复。"
                 )
 
+            self._install_calendar(conn)
+            if current_version == 2 and table_exists:
+                if conn.execute("SELECT * FROM original EXCEPT SELECT * FROM records LIMIT 1").fetchone():
+                    raise RuntimeError("迁移改变了课程数据")
+            if conn.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise RuntimeError("迁移后完整性检查失败")
             # 所有步骤成功后才更新数据库版本
             conn.execute(
                 f"PRAGMA user_version = {DB_VERSION}"
@@ -509,7 +528,7 @@ class Database:
 
         # 保留最近 keep 份备份
         backups = sorted(
-            backup_dir.glob("course_manager_*.db"),
+            (p for p in backup_dir.glob("course_manager_*.db") if not p.name.startswith("course_manager_pre_")),
             key=lambda p: p.stat().st_mtime,
             reverse=True
         )
@@ -873,7 +892,7 @@ class Database:
     # 安全替换全部课程记录
     # -------------------------------------------------
 
-    def replace_records(self, rows, backup=True):
+    def replace_records(self, rows, backup=True, *, calendar=None, apply_config=None):
         """
         JSON 恢复时使用。
 
@@ -973,6 +992,8 @@ class Database:
                 ]
             ))
 
+        if calendar is not None:
+            events, exceptions = validate_calendar(*calendar)
         # 在破坏旧数据前创建快照
         if backup:
             self.create_backup()
@@ -998,6 +1019,7 @@ class Database:
 
         with self.connect() as conn:
 
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute("DELETE FROM records")
 
             for record_id, values in prepared:
@@ -1016,4 +1038,158 @@ class Database:
                         [record_id] + values
                     )
 
+            if calendar is not None:
+                conn.execute("DELETE FROM calendar_event_exceptions")
+                conn.execute("DELETE FROM calendar_events")
+                self._insert_events(conn, "calendar_events", FIELDS, events)
+                self._insert_events(conn, "calendar_event_exceptions", EX_FIELDS, exceptions)
+            if apply_config:
+                apply_config()
         return len(prepared)
+
+    @staticmethod
+    def _install_calendar(conn):
+        conn.execute("""CREATE TABLE calendar_events (
+            id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL,
+            start_at TEXT NOT NULL, end_at TEXT NOT NULL CHECK(end_at > start_at),
+            all_day INTEGER NOT NULL CHECK(all_day IN (0,1)), category TEXT NOT NULL,
+            color TEXT, timezone TEXT NOT NULL, reminder_minutes INTEGER,
+            recurrence_rule TEXT, recurrence_until TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT)""")
+        conn.execute("""CREATE TABLE calendar_event_exceptions (
+            event_id TEXT NOT NULL REFERENCES calendar_events(id) ON DELETE CASCADE,
+            occurrence_start TEXT NOT NULL, action TEXT NOT NULL CHECK(action IN ('skip','override')),
+            override_data TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(event_id, occurrence_start))""")
+        for field in ("start_at", "end_at", "recurrence_until"):
+            conn.execute(f"CREATE INDEX idx_events_{field} ON calendar_events(deleted_at, {field})")
+
+    @staticmethod
+    def _insert_events(conn, table, fields, rows):
+        placeholders = ",".join(":" + f for f in fields)
+        conn.executemany(f"INSERT INTO {table} ({','.join(fields)}) VALUES ({placeholders})", rows)
+
+    def save_event(self, values, event_id=None):
+        now = self._utc_now()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if event_id:
+                old = conn.execute("SELECT * FROM calendar_events WHERE id=? AND deleted_at IS NULL",
+                                   (event_id,)).fetchone()
+                if not old:
+                    raise ValueError("日程不存在或已删除")
+                row = dict(old)
+            else:
+                row = dict.fromkeys(FIELDS)
+                row.update(id=str(uuid.uuid4()), created_at=now, description="", timezone="local",
+                           category="personal", all_day=0)
+            if set(values) - set(FIELDS[1:12]):
+                raise ValueError("未知日程字段")
+            row.update(values)
+            row["updated_at"] = now
+            row = validate_event(row)
+            if event_id:
+                assignments = ",".join(f"{f}=:{f}" for f in FIELDS[1:])
+                conn.execute(f"UPDATE calendar_events SET {assignments} WHERE id=:id", row)
+            else:
+                self._insert_events(conn, "calendar_events", FIELDS, [row])
+            return row["id"]
+
+    def delete_event(self, event_id):
+        with self.connect() as conn:
+            conn.execute("""UPDATE calendar_events SET deleted_at=?, updated_at=?
+                            WHERE id=? AND deleted_at IS NULL""",
+                         (self._utc_now(), self._utc_now(), event_id))
+
+    def calendar_sources(self, first=None, last=None, reminders=False):
+        sql = "SELECT * FROM calendar_events WHERE deleted_at IS NULL"
+        params = ()
+        if first is not None:
+            sql += " AND (recurrence_rule IS NOT NULL OR (start_at < ? AND end_at > ?))"
+            params = ((last + timedelta(days=1)).isoformat(), first.isoformat()+"T00:00")
+        if reminders:
+            sql += """ AND (reminder_minutes IS NOT NULL OR EXISTS (
+                    SELECT 1 FROM calendar_event_exceptions x
+                    WHERE x.event_id=calendar_events.id AND x.action='override'))"""
+        with self.connect() as conn:
+            conn.execute("BEGIN")
+            events = [dict(r) for r in conn.execute(sql, params)]
+            exceptions = {}
+            for row in conn.execute("SELECT * FROM calendar_event_exceptions"):
+                exceptions.setdefault(row["event_id"], []).append(dict(row))
+        return [(event, exceptions.get(event["id"], [])) for event in events]
+
+    def events_between(self, first, last):
+        items = [item for event, exceptions in self.calendar_sources(first, last)
+                 for item in occurrences(event, exceptions, first, last)]
+        return sorted(items, key=lambda item: item["start_at"])
+
+    def change_occurrence(self, event_id, original, scope, values=None):
+        """单次变更写例外；截断和拆分系列在同一事务完成。"""
+        now = self._utc_now()
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            source = conn.execute("SELECT * FROM calendar_events WHERE id=? AND deleted_at IS NULL",
+                                  (event_id,)).fetchone()
+            if not source or not source["recurrence_rule"] or scope not in ("one", "future", "all"):
+                raise ValueError("重复系列不可用")
+            base = dict(source)
+            instant = datetime.fromisoformat(original)
+            cutoff = instant.date()
+            anchor = datetime.fromisoformat(base["start_at"])
+            rule = parse_rule(base["recurrence_rule"])
+            if (instant.time() != anchor.time() or not matches(anchor.date(), cutoff, rule)
+                    or (base["recurrence_until"] and cutoff > date.fromisoformat(base["recurrence_until"]))):
+                raise ValueError("此日期已不属于当前系列，请刷新日历")
+            if values is not None:
+                if set(values) - set(FIELDS[1:12]):
+                    raise ValueError("日程字段无效")
+                candidate = dict(base, **values)
+                if scope != "all":
+                    duration = datetime.fromisoformat(base["end_at"]) - anchor
+                    if "start_at" not in values:
+                        candidate["start_at"] = original
+                    if "end_at" not in values:
+                        candidate["end_at"] = (instant + duration).isoformat(timespec="minutes")
+                if scope == "one":
+                    candidate["recurrence_until"] = None
+                changed = validate_event(candidate)
+                same_rule = parse_rule(changed["recurrence_rule"]) == rule
+            if scope == "one":
+                patch = None
+                if values is not None:
+                    patch = json.dumps({k: changed[k] for k in FIELDS[1:10]}, ensure_ascii=False)
+                conn.execute("INSERT OR REPLACE INTO calendar_event_exceptions VALUES (?,?,?,?,?)",
+                             (event_id, original, "skip" if patch is None else "override", patch, now))
+                conn.execute("UPDATE calendar_events SET updated_at=? WHERE id=?", (now, event_id))
+                return
+            if scope == "all" or cutoff <= date.fromisoformat(base["start_at"][:10]):
+                if values is None:
+                    conn.execute("UPDATE calendar_events SET deleted_at=?,updated_at=? WHERE id=?",
+                                 (now, now, event_id))
+                else:
+                    changed["updated_at"] = now
+                    conn.execute("UPDATE calendar_events SET " + ",".join(f"{k}=:{k}" for k in FIELDS[1:])
+                                 + " WHERE id=:id", changed)
+                    if changed["start_at"] != base["start_at"] or not same_rule:
+                        conn.execute("DELETE FROM calendar_event_exceptions WHERE event_id=?", (event_id,))
+                return
+            conn.execute("UPDATE calendar_events SET recurrence_until=?,updated_at=? WHERE id=?",
+                         ((cutoff-timedelta(days=1)).isoformat(), now, event_id))
+            if values is not None:
+                changed.update(id=str(uuid.uuid4()), created_at=now, updated_at=now)
+                self._insert_events(conn, "calendar_events", FIELDS, [changed])
+                if same_rule and changed["start_at"] == original:
+                    conn.execute("UPDATE calendar_event_exceptions SET event_id=? "
+                                 "WHERE event_id=? AND occurrence_start>?", (changed["id"], event_id, original))
+            conn.execute("DELETE FROM calendar_event_exceptions WHERE event_id=? AND occurrence_start>=?",
+                         (event_id, original))
+
+    def series(self, event_id):
+        with self.connect() as conn:
+            return dict(conn.execute("SELECT * FROM calendar_events WHERE id=?", (event_id,)).fetchone())
+
+    def backup_tables(self):
+        with self.connect() as conn:
+            conn.execute("BEGIN")
+            return {table: [dict(r) for r in conn.execute(f"SELECT * FROM {table}")]
+                    for table in ("records", "calendar_events", "calendar_event_exceptions")}

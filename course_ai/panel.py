@@ -22,6 +22,9 @@ Android Kivy 聊天界面优化版
 """
 
 import threading
+from pathlib import Path
+from urllib.parse import urlsplit
+from .core import ModelSettings, DEFAULT_URL, MODELS, normalize_base
 
 from datetime import date, datetime
 
@@ -31,7 +34,7 @@ from kivy.core.clipboard import Clipboard
 from kivy.core.window import Window
 from kivy.utils import platform
 
-from kivy.graphics import Color, RoundedRectangle
+from kivy.graphics import Color, RoundedRectangle, Line
 
 from kivy.effects.scroll import ScrollEffect
 
@@ -103,6 +106,9 @@ class Card(BoxLayout):
                 radius=[dp(radius)]
             )
 
+            Color(.35, .49, .70, .22)
+            self.edge = Line(width=dp(.6))
+            self.radius = dp(radius)
         self.bind(
             pos=self._sync,
             size=self._sync
@@ -112,6 +118,7 @@ class Card(BoxLayout):
 
         self._rect.pos = self.pos
         self._rect.size = self.size
+        self.edge.rounded_rectangle = (*self.pos, *self.size, self.radius)
 
 
 # ==========================================================
@@ -208,7 +215,7 @@ class ChineseSpinnerOption(SpinnerOption):
 
 def field(hint="", value="", password=False):
 
-    return TextInput(
+    widget = TextInput(
         text=value,
         hint_text=hint,
 
@@ -239,6 +246,19 @@ def field(hint="", value="", password=False):
 
         cursor_color=BLUE
     )
+
+
+    def reveal(w, focused):
+        if focused:
+            def show(_):
+                parent = w.parent
+                while parent and not isinstance(parent, ScrollView):
+                    parent = parent.parent
+                if parent:
+                    parent.scroll_to(w, padding=dp(12))
+            Clock.schedule_once(show, .25)
+    widget.bind(focus=reveal)
+    return widget
 
 
 def row(height=44):
@@ -336,6 +356,13 @@ def open_panel(app):
         app.db.path
     )
 
+    try:
+        settings = ModelSettings(Path(app.db.path).parent / "ai" / "course_models.json")
+    except (OSError, ValueError, AttributeError, TypeError):
+        app.notice("AI 配置读取失败", "请检查本机 AI 配置文件，原配置已保留。")
+        return
+    if settings.config[2]:
+        agent.configure(*settings.config)
     state = {
         "busy": False,
 
@@ -397,7 +424,7 @@ def open_panel(app):
     )
 
     status = Label(
-        text="本机离线查询可用",
+        text="请先配置 API Key",
 
         font_name="ChineseFont",
         font_size="12sp",
@@ -641,7 +668,7 @@ def open_panel(app):
         if agent.config:
 
             status.text = (
-                "AI 服务已配置 · 本机查询可用"
+                "已配置 · 本机查询可用"
             )
 
             status.color = GREEN
@@ -649,7 +676,7 @@ def open_panel(app):
         else:
 
             status.text = (
-                "本机离线查询可用"
+                "请先配置 API Key"
             )
 
             status.color = DARK_BLUE
@@ -782,7 +809,7 @@ def open_panel(app):
         message_column = BoxLayout(
             orientation="vertical",
 
-            size_hint_x=.88,
+            size_hint_x=.92,
 
             size_hint_y=None,
 
@@ -840,15 +867,15 @@ def open_panel(app):
             size_hint_y=None,
 
             padding=[
-                dp(14),
-                dp(11),
-                dp(14),
-                dp(11)
+                dp(16),
+                dp(13),
+                dp(16),
+                dp(13)
             ],
 
             spacing=dp(1),
 
-            radius=18,
+            radius=20,
 
             bg=bubble_color
         )
@@ -1034,12 +1061,9 @@ def open_panel(app):
 
         append_message(
             (
-                "你好，我是你的课程管家助手。\n\n"
-                "我可以帮你查询课程安排、工资收入、"
-                "加班课时和学生统计。\n\n"
-                "点击顶部「本机查询」，"
-                "无需联网即可读取课程数据。\n\n"
-                "配置 AI 服务后，还可以直接输入问题。"
+                "今天想了解什么？\n\n"
+                "点击「本机查询」离线查看课程、工资和学生统计。"
+                "在线提问前，请在「AI 设置」填写 API Key。"
             ),
             "assistant",
             True
@@ -1363,6 +1387,56 @@ def open_panel(app):
     # AI 模型设置
     # ======================================================
 
+    def persist(url, model, key):
+        try:
+            settings.save(url, model, key)
+        except (ValueError, OSError):
+            app.notice("未保存", "请检查 HTTPS 地址、模型名称和存储权限。")
+            return False
+        if key:
+            agent.configure(*settings.config)
+        else:
+            agent.config = None
+            agent.reset()
+        model_btn.text = settings.config[1]
+        refresh_status()
+        return True
+
+    def choose_model(target=None):
+        if state["busy"]:
+            app.notice("请稍候", "当前查询尚未结束。")
+            return
+        question.focus = False
+        current = target.text if target is not None else settings.config[1]
+        box = app.column(dp(6))
+        box.padding = dp(8)
+        scroll = ScrollView(do_scroll_x=False, bar_width=dp(3))
+        scroll.add_widget(box)
+        picker = make_popup("选择模型", scroll, (.94, .84))
+
+        def select(name):
+            if target is not None:
+                target.text = name
+            elif not persist(settings.config[0], name, settings.config[2]):
+                return
+            picker.dismiss()
+
+        for name in settings.models:
+            option = app.button(name, lambda n=name: select(n), 46,
+                                "blue" if name == current else "gray")
+            option.font_size = "13sp"
+            option.shorten = True
+            option.bind(size=lambda w, *_: setattr(w, "text_size", (w.width-dp(12), None)))
+            option.halign = "center"
+            box.add_widget(option)
+        custom = field("输入自定义模型名称")
+        box.add_widget(custom)
+        box.add_widget(app.button("使用自定义模型", lambda: select(custom.text.strip())
+                                  if custom.text.strip() else setattr(custom, "focus", True), 44, "soft"))
+        box.add_widget(app.button("取消", picker.dismiss, 44, "gray"))
+        picker.open()
+        return picker
+
     def open_settings():
 
         if state["busy"]:
@@ -1376,11 +1450,7 @@ def open_panel(app):
 
         question.focus = False
 
-        old = agent.config or (
-            "",
-            "",
-            ""
-        )
+        old = settings.config
 
         box = app.column(
             dp(9)
@@ -1407,9 +1477,8 @@ def open_panel(app):
             old[0]
         )
 
-        box.add_widget(
-            url_field
-        )
+        box.add_widget(url_field)
+        box.add_widget(app.button("恢复默认 API 地址", lambda: setattr(url_field, "text", DEFAULT_URL), 44, "soft"))
 
         box.add_widget(
             app.label(
@@ -1422,9 +1491,8 @@ def open_panel(app):
             old[1]
         )
 
-        box.add_widget(
-            model_field
-        )
+        box.add_widget(model_field)
+        box.add_widget(app.button("选择预设或自定义模型", lambda: choose_model(model_field), 44, "soft"))
 
         box.add_widget(
             app.label(
@@ -1464,7 +1532,7 @@ def open_panel(app):
             ChatLabel(
                 text=(
                     "数据与隐私\n\n"
-                    "配置仅在本次运行期间保留。\n"
+                    "配置保存在本机私有目录，不随课程备份上传。\n"
                     "在线提问会向你设置的服务发送问题、"
                     "近期对话和查询所需的统计数字，"
                     "其中可能包含工资金额。\n"
@@ -1500,76 +1568,34 @@ def open_panel(app):
             (.94, .86)
         )
 
-        def save():
+        confirmed_host = None
 
+        def save():
+            nonlocal confirmed_host
             url = url_field.text.strip()
 
             model = model_field.text.strip()
 
             key = key_field.text.strip()
 
-            if not url.startswith(
-                "https://"
-            ):
-
-                app.notice(
-                    "配置错误",
-                    "请填写 HTTPS 接口地址。"
-                )
-
-                return
-
-            if not model or not key:
-
-                app.notice(
-                    "配置错误",
-                    "请填写模型名称和 API Key。"
-                )
-
-                return
-
             try:
-
-                agent.configure(
-                    url,
-                    model,
-                    key
-                )
-
-            except Exception:
-
-                app.notice(
-                    "配置失败",
-                    "请检查接口地址、模型名称和密钥。"
-                )
-
+                host = urlsplit(normalize_base(url)).netloc
+                changed = host != urlsplit(old[0]).netloc
+            except ValueError:
+                app.notice("配置错误", "请填写有效的 HTTPS 接口地址。")
                 return
-
-            refresh_status()
-
-            dialog.dismiss()
-
-            app.notice(
-                "配置成功",
-                "已更新本次运行使用的模型配置。"
-            )
+            if changed and key and key == old[2] and host != confirmed_host:
+                key_field.text = ""
+                app.notice("服务地址已更换", "请为新服务重新填写 API Key，旧密钥不会自动发送。")
+                confirmed_host = host
+                return
+            if persist(url, model, key):
+                dialog.dismiss()
 
         def remove_config():
-
-            agent.config = None
-
-            agent.reset()
-
-            key_field.text = ""
-
-            refresh_status()
-
-            dialog.dismiss()
-
-            app.notice(
-                "已移除配置",
-                "已切换至本机查询模式。"
-            )
+            if persist(DEFAULT_URL, MODELS[0], ""):
+                key_field.text = ""
+                dialog.dismiss()
 
         box.add_widget(
             app.button(
@@ -1738,7 +1764,20 @@ def open_panel(app):
     # 顶部操作栏
     # ======================================================
 
-    tools = row(42)
+    model_row = Card(orientation="horizontal", size_hint_y=None, height=dp(48),
+                     padding=[dp(5), dp(2)], spacing=dp(4), bg=WHITE, radius=22)
+    model_btn = app.button(settings.config[1], choose_model, 44, "soft")
+    model_btn.font_size = "13sp"
+    model_btn.shorten = True
+    model_btn.halign = "center"
+    model_btn.bind(size=lambda w, *_: setattr(w, "text_size", (w.width-dp(18), None)))
+    model_row.add_widget(model_btn)
+    change = app.button("切换", choose_model, 44, "blue")
+    change.size_hint_x = None
+    change.width = dp(62)
+    model_row.add_widget(change)
+    root.add_widget(model_row)
+    tools = row(44)
 
     tools.add_widget(
         app.button(
@@ -1767,6 +1806,9 @@ def open_panel(app):
         )
     )
 
+    for tool in tools.children:
+        tool.font_size = "13sp"
+        tool.padding = (0, 0)
     root.add_widget(tools)
 
     root.add_widget(status_card)
@@ -1827,6 +1869,9 @@ def open_panel(app):
             )
         )
 
+    for quick in quick_row.children:
+        quick.font_size = "12sp"
+        quick.padding = (0, 0)
     root.add_widget(quick_row)
 
     # ======================================================
@@ -1853,6 +1898,7 @@ def open_panel(app):
         "输入你的问题……"
     )
 
+    question.background_color = WHITE
     question.bind(
         on_text_validate=lambda *_:
         send()
@@ -1871,7 +1917,7 @@ def open_panel(app):
 
     send_button.size_hint_x = None
 
-    send_button.width = dp(72)
+    send_button.width = dp(68)
 
     input_card.add_widget(
         send_button

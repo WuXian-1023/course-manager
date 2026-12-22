@@ -97,6 +97,10 @@ NUMBER_COLUMNS = {
 # 文件路径处理
 # =====================================================
 
+def excel_filename(day, monthly=False):
+    return day.strftime("课程课时统计_%Y年%m月.xlsx" if monthly else "课程课时统计_%Y-%m-%d.xlsx")
+
+
 def _unique_path(path):
     """
     如果文件已存在，自动添加序号。
